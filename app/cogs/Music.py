@@ -3,7 +3,7 @@ from discord.ext import commands
 import yt_dlp
 import asyncio
 import os
-from collections import defaultdict
+import time
 
 COOKIE_FILE = "./data/cookies.txt"
 
@@ -11,12 +11,24 @@ class Music(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.queues = {}
-        self.locks = defaultdict(asyncio.Lock)
+        self.current = {}
+        self.looping = set()
+        self.volumes = {}
 
     async def cog_check(self, ctx):
         if ctx.guild is None:
             raise commands.NoPrivateMessage()
         return True
+
+    def reset(self, guild_id):
+        self.queues.pop(guild_id, None)
+        self.current.pop(guild_id, None)
+        self.looping.discard(guild_id)
+
+    @staticmethod
+    def is_active(vc):
+        # discord.py does not count a paused song as playing
+        return bool(vc and (vc.is_playing() or vc.is_paused()))
 
     def get_queue(self, guild_id):
         return self.queues.setdefault(guild_id, [])
@@ -54,29 +66,45 @@ class Music(commands.Cog):
             "options": "-vn"
         }
 
-        # Two !play commands at once must not both start a song, and
-        # skip/stop/leave wait here until a loading song can be stopped
-        async with self.locks[ctx.guild.id]:
-            while True:
-                queue = self.get_queue(ctx.guild.id)
-                vc = ctx.voice_client
-                if not queue or not vc or not vc.is_connected() or vc.is_playing():
-                    return
-
-                song = queue.pop(0)
-                try:
-                    source = await discord.FFmpegOpusAudio.from_probe(song["url"], **ffmpeg_opts)
-                    vc.play(
-                        source,
-                        after=lambda e: asyncio.run_coroutine_threadsafe(self.play_next(ctx), self.bot.loop)
-                    )
-                except Exception as e:
-                    # Move on to the next song in the queue
-                    await ctx.send(f"⚠️ Error playing **{song['title']}**.")
-                    print(f"Playback error: {e}")
-                    continue
-                await ctx.send(f"🎶 Now playing: **{song['title']}**")
+        guild_id = ctx.guild.id
+        # Nothing may await between the checks and vc.play, or two songs could start at once
+        while True:
+            vc = ctx.voice_client
+            if not vc or not vc.is_connected() or self.is_active(vc):
                 return
+
+            song = self.current.pop(guild_id, None)
+            if song and time.monotonic() - song["started"] < 3:
+                # ffmpeg reports a refused link only by ending at once
+                self.looping.discard(guild_id)
+                await ctx.send(f"⚠️ Couldn't play **{song['title']}**. YouTube may be blocking the bot.")
+                continue
+            repeat = song is not None and guild_id in self.looping
+            if not repeat:
+                queue = self.get_queue(guild_id)
+                if not queue:
+                    return
+                song = queue.pop(0)
+
+            try:
+                source = discord.PCMVolumeTransformer(
+                    discord.FFmpegPCMAudio(song["url"], **ffmpeg_opts),
+                    volume=self.volumes.get(guild_id, 100) / 100
+                )
+                vc.play(
+                    source,
+                    after=lambda e: asyncio.run_coroutine_threadsafe(self.play_next(ctx), self.bot.loop)
+                )
+            except Exception as e:
+                # Move on to the next song in the queue
+                self.looping.discard(guild_id)
+                await ctx.send(f"⚠️ Error playing **{song['title']}**.")
+                print(f"Playback error: {e}")
+                continue
+            self.current[guild_id] = {**song, "started": time.monotonic()}
+            if not repeat:
+                await ctx.send(f"🎶 Now playing: **{song['title']}**")
+            return
 
     @commands.command(
         aliases=["p"],
@@ -88,7 +116,7 @@ class Music(commands.Cog):
         if not ctx.author.voice:
             return await ctx.send("❌ You must be in a voice channel.")
         if ctx.voice_client is None:
-            self.queues.pop(ctx.guild.id, None)
+            self.reset(ctx.guild.id)
             await ctx.author.voice.channel.connect()
 
         # yt-dlp blocks, so keep it off the event loop
@@ -99,8 +127,7 @@ class Music(commands.Cog):
         queue = self.get_queue(ctx.guild.id)
         queue.append(song)
 
-        vc = ctx.voice_client
-        if vc and (vc.is_playing() or self.locks[ctx.guild.id].locked()):
+        if self.is_active(ctx.voice_client):
             await ctx.send(f"📥 Queued: **{song['title']}**")
         else:
             await self.play_next(ctx)
@@ -112,12 +139,71 @@ class Music(commands.Cog):
     )
     async def skip(self, ctx):
         """Skip the current song."""
-        async with self.locks[ctx.guild.id]:
-            if ctx.voice_client and ctx.voice_client.is_playing():
-                ctx.voice_client.stop()
-                await ctx.send("⏭️ Skipped.")
-            else:
-                await ctx.send("⚠️ Nothing is playing.")
+        if self.is_active(ctx.voice_client):
+            # Forget the song so loop does not bring it back
+            self.current.pop(ctx.guild.id, None)
+            self.looping.discard(ctx.guild.id)
+            ctx.voice_client.stop()
+            await ctx.send("⏭️ Skipped.")
+        else:
+            await ctx.send("⚠️ Nothing is playing.")
+
+    @commands.command(aliases=["q"], help="Show the songs that are waiting.")
+    async def queue(self, ctx):
+        queue = self.get_queue(ctx.guild.id)
+        if not queue:
+            return await ctx.send("📭 The queue is empty.")
+        lines = [f"{i}. {song['title']}" for i, song in enumerate(queue[:10], start=1)]
+        if len(queue) > 10:
+            lines.append(f"…and {len(queue) - 10} more")
+        await ctx.send("📜 **Queue**\n" + "\n".join(lines))
+
+    @commands.command(aliases=["np"], help="Show the current song.")
+    async def nowplaying(self, ctx):
+        song = self.current.get(ctx.guild.id)
+        if not song or not self.is_active(ctx.voice_client):
+            return await ctx.send("⚠️ Nothing is playing.")
+        state = "⏸️ Paused" if ctx.voice_client.is_paused() else "🎶 Now playing"
+        loop = " 🔁" if ctx.guild.id in self.looping else ""
+        await ctx.send(f"{state}: **{song['title']}**{loop}")
+
+    @commands.command(help="Pause the current song.")
+    async def pause(self, ctx):
+        if ctx.voice_client and ctx.voice_client.is_playing():
+            ctx.voice_client.pause()
+            await ctx.send("⏸️ Paused.")
+        else:
+            await ctx.send("⚠️ Nothing is playing.")
+
+    @commands.command(help="Continue a paused song.")
+    async def resume(self, ctx):
+        if ctx.voice_client and ctx.voice_client.is_paused():
+            ctx.voice_client.resume()
+            await ctx.send("▶️ Resumed.")
+        else:
+            await ctx.send("⚠️ Nothing is paused.")
+
+    @commands.command(aliases=["repeat"], help="Turn repeating the current song on or off.")
+    async def loop(self, ctx):
+        if ctx.guild.id in self.looping:
+            self.looping.discard(ctx.guild.id)
+            await ctx.send("➡️ Loop is off.")
+        elif self.is_active(ctx.voice_client):
+            self.looping.add(ctx.guild.id)
+            await ctx.send("🔁 Loop is on.")
+        else:
+            await ctx.send("⚠️ Nothing is playing.")
+
+    @commands.command(aliases=["vol"], help="Show or set the volume, from 0 to 100.")
+    async def volume(self, ctx, percent: int = None):
+        if percent is None:
+            return await ctx.send(f"🔊 Volume is **{self.volumes.get(ctx.guild.id, 100)}%**.")
+        if not 0 <= percent <= 100:
+            return await ctx.send("⚠️ Volume must be between 0 and 100.")
+        self.volumes[ctx.guild.id] = percent
+        if self.is_active(ctx.voice_client):
+            ctx.voice_client.source.volume = percent / 100
+        await ctx.send(f"🔊 Volume set to **{percent}%**.")
 
     @commands.command(
         aliases=["clear", "end"],
@@ -126,11 +212,10 @@ class Music(commands.Cog):
     )
     async def stop(self, ctx):
         """Stop playback and clear the queue."""
-        async with self.locks[ctx.guild.id]:
-            if ctx.voice_client:
-                self.queues[ctx.guild.id] = []
-                ctx.voice_client.stop()
-                await ctx.send("⏹️ Stopped and cleared queue.")
+        if ctx.voice_client:
+            self.reset(ctx.guild.id)
+            ctx.voice_client.stop()
+            await ctx.send("⏹️ Stopped and cleared queue.")
 
     @commands.command(
         aliases=["dc", "disconnect", "bye"],
@@ -139,13 +224,12 @@ class Music(commands.Cog):
     )
     async def leave(self, ctx):
         """Disconnect the bot from the voice channel."""
-        async with self.locks[ctx.guild.id]:
-            if ctx.voice_client:
-                self.queues.pop(ctx.guild.id, None)
-                await ctx.voice_client.disconnect()
-                await ctx.send("👋 Left the voice channel.")
-            else:
-                await ctx.send("❌ Not in a voice channel.")
+        if ctx.voice_client:
+            self.reset(ctx.guild.id)
+            await ctx.voice_client.disconnect()
+            await ctx.send("👋 Left the voice channel.")
+        else:
+            await ctx.send("❌ Not in a voice channel.")
 
 async def setup(bot):
     await bot.add_cog(Music(bot))

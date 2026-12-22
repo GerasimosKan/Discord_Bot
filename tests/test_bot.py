@@ -59,39 +59,104 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await cog.afk_check.coro(cog)
         member.move_to.assert_awaited_once_with(afk)
 
+    def music(self, *titles):
+        """Music cog with a fake voice client that behaves like discord.py's"""
+        cog, state = self.bot.get_cog("Music"), {"now": None}
+        vc = MagicMock(played=[])
+
+        def play(source, after):
+            vc.played.append(source)
+            vc.source = source
+            state["now"] = "playing"
+
+        vc.play.side_effect = play
+        vc.stop.side_effect = lambda: state.update(now=None)
+        vc.pause.side_effect = lambda: state.update(now="paused")
+        vc.resume.side_effect = lambda: state.update(now="playing")
+        vc.is_playing.side_effect = lambda: state["now"] == "playing"
+        vc.is_paused.side_effect = lambda: state["now"] == "paused"
+        ctx = MagicMock(send=AsyncMock(), voice_client=vc)
+        cog.queues[ctx.guild.id] = [{"url": t, "title": t} for t in titles]
+        for name, fake in (("FFmpegPCMAudio", self.ffmpeg),
+                           ("PCMVolumeTransformer", lambda url, volume: NS(url=url, volume=volume))):
+            patcher = patch(f"discord.{name}", fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return cog, ctx, vc
+
+    @staticmethod
+    def ffmpeg(url, **options):
+        if url == "bad":
+            raise OSError(url)
+        return url
+
+    async def run_command(self, cog, ctx, name, *args):
+        await self.bot.get_command(name).callback(cog, ctx, *args)
+        return ctx.send.call_args.args[0]
+
     async def test_failed_song_is_skipped(self):
-        cog = self.bot.get_cog("Music")
-        vc = MagicMock()
-        vc.is_playing.return_value = False
-        ctx = MagicMock(send=AsyncMock(), voice_client=vc)
-        cog.queues[ctx.guild.id] = [{"url": "a", "title": "bad"}, {"url": "b", "title": "good"}]
-        with patch("discord.FFmpegOpusAudio.from_probe", AsyncMock(side_effect=[OSError("x"), "src"])):
+        cog, ctx, vc = self.music("bad", "good")
+        await cog.play_next(ctx)
+        self.assertEqual([s.url for s in vc.played], ["good"])
+
+    async def test_paused_song_is_not_replaced(self):
+        cog, ctx, vc = self.music("a", "b")
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "pause")
+        await cog.play_next(ctx)
+        self.assertEqual([s.url for s in vc.played], ["a"])
+        self.assertIn("Paused", await self.run_command(cog, ctx, "nowplaying"))
+        self.assertIn("1. b", await self.run_command(cog, ctx, "queue"))
+        await self.run_command(cog, ctx, "resume")
+        self.assertTrue(vc.is_playing())
+
+    async def test_loop_repeats_until_skipped(self):
+        cog, ctx, vc = self.music("a", "b")
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "loop")
+        for _ in range(2):  # the song ends by itself
+            cog.current[ctx.guild.id]["started"] -= 60
+            vc.stop()
             await cog.play_next(ctx)
-        self.assertEqual(vc.play.call_args.args, ("src",))
-        self.assertIn("good", ctx.send.call_args.args[0])
+        await self.run_command(cog, ctx, "skip")
+        await cog.play_next(ctx)
+        self.assertEqual([s.url for s in vc.played], ["a", "a", "a", "b"])
+        self.assertFalse(cog.looping)
 
-    async def test_stop_while_song_is_loading(self):
-        cog = self.bot.get_cog("Music")
-        loading, release = asyncio.Event(), asyncio.Event()
+    async def test_refused_song_is_reported(self):
+        cog, ctx, vc = self.music("a", "b")
+        await cog.play_next(ctx)
+        vc.stop()  # ends at once, like a 403 from YouTube
+        await cog.play_next(ctx)
+        self.assertIn("Couldn't play **a**", ctx.send.call_args_list[1].args[0])
+        self.assertEqual([s.url for s in vc.played], ["a", "b"])
 
-        async def probe(*args, **kwargs):
-            loading.set()
-            await release.wait()
-            return "src"
+    async def test_loop_gives_up_on_dead_link(self):
+        cog, ctx, vc = self.music("a")
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "loop")
+        vc.stop()
+        await cog.play_next(ctx)
+        self.assertEqual(len(vc.played), 1)
+        self.assertFalse(cog.looping)
 
-        vc = MagicMock()
-        vc.is_playing.return_value = False
-        ctx = MagicMock(send=AsyncMock(), voice_client=vc)
-        cog.queues[ctx.guild.id] = [{"url": "a", "title": "a"}, {"url": "b", "title": "b"}]
-        with patch("discord.FFmpegOpusAudio.from_probe", probe):
-            playing = asyncio.create_task(cog.play_next(ctx))
-            await loading.wait()
-            stopping = asyncio.create_task(cog.stop.callback(cog, ctx))
-            await asyncio.sleep(0)
-            release.set()
-            await asyncio.wait_for(asyncio.gather(playing, stopping), 5)
-        self.assertEqual([c[0] for c in vc.method_calls if c[0] in ("play", "stop")], ["play", "stop"])
-        self.assertEqual(cog.queues[ctx.guild.id], [])
+    async def test_stop_clears_everything(self):
+        cog, ctx, vc = self.music("a", "b")
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "loop")
+        await self.run_command(cog, ctx, "stop")
+        await cog.play_next(ctx)
+        self.assertEqual(len(vc.played), 1)
+
+    async def test_volume(self):
+        cog, ctx, vc = self.music("a", "b")
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "volume", 40)
+        self.assertEqual(vc.source.volume, 0.4)
+        self.assertIn("between", await self.run_command(cog, ctx, "volume", 101))
+        await self.run_command(cog, ctx, "skip")
+        await cog.play_next(ctx)
+        self.assertEqual(vc.source.volume, 0.4)
 
     async def test_play_only_opens_youtube(self):
         hits = []
