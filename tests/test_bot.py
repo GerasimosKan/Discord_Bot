@@ -1,7 +1,11 @@
 """Run from the app folder: python -m unittest discover -s ../tests"""
 import asyncio
+import itertools
+import pathlib
 import sys
+import tempfile
 import threading
+import unicodedata
 import unittest
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -16,12 +20,21 @@ from cogs.Music import STATIONS
 from main import MyBot
 
 
+guild_ids = itertools.count(1)
+
+
 class BotTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = MyBot()
         self.bot.loop = MagicMock()
         with patch("threading.Thread"):  # no web server during tests
             await self.bot.setup_hook()
+        # Only now, because loading the cogs imports Music again
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patcher = patch("cogs.Music.MUSIC_DIR", folder.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     async def asyncTearDown(self):
         self.bot.get_cog("AutoAFK").afk_check.cancel()
@@ -77,6 +90,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         vc.is_playing.side_effect = lambda: state["now"] == "playing"
         vc.is_paused.side_effect = lambda: state["now"] == "paused"
         ctx = MagicMock(send=AsyncMock(), voice_client=vc)
+        ctx.guild.id = next(guild_ids)
         cog.queues[ctx.guild.id] = [{"url": t, "title": t} for t in titles]
         for name, fake in (("FFmpegPCMAudio", self.ffmpeg),
                            ("PCMVolumeTransformer", lambda url, volume: NS(url=url, volume=volume))):
@@ -164,7 +178,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await cog.play_next(ctx)
         await self.play(cog, ctx, "Rebel")
         await cog.play_next(ctx)
-        ctx.message.attachments = [NS(url="file", filename="x.mp3", content_type="audio/mpeg")]
+        ctx.message.attachments = [NS(url="file", filename="x.mp3", content_type="audio/mpeg", title=None, size=99 * 1024**2)]
         await cog.play.callback(cog, ctx)
         await cog.play_next(ctx)
         self.assertEqual([s.url for s in vc.played], ["a", STATIONS[3][2], "file"])
@@ -265,7 +279,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         cog, ctx, vc = self.music()
 
         async def attach():
-            ctx.message.attachments = [NS(url="file", filename="x.mp3", content_type="audio/mpeg")]
+            ctx.message.attachments = [NS(url="file", filename="x.mp3", content_type="audio/mpeg", title=None, size=99 * 1024**2)]
             await cog.play.callback(cog, ctx)
 
         await self.play_while_connecting(cog, ctx, attach)
@@ -317,6 +331,93 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_radio_still_works_as_a_name(self):
         self.assertIs(self.bot.get_command("radio"), self.bot.get_command("play"))
+
+    async def attach(self, cog, ctx, filename, query=None, data=b"sound", title=None):
+        ctx.message.attachments = [NS(url="http://discord/x", filename=filename, title=title, size=len(data),
+                                      content_type="audio/mpeg", read=AsyncMock(return_value=data))]
+        await cog.play.callback(cog, ctx, query=query)
+
+    async def test_attached_file_is_saved_and_found_by_name(self):
+        cog, ctx, vc = self.music()
+        await self.attach(cog, ctx, "x.mp3", title="Η Μπαλάντα_των Χριστουγέννων")
+        saved = cog.saved_songs(ctx.guild.id)
+        self.assertEqual([p.name for p in saved], ["Η Μπαλάντα των Χριστουγέννων.mp3"])
+        self.assertEqual(saved[0].read_bytes(), b"sound")
+        self.assertEqual(vc.played[0].url, str(saved[0]))
+        with patch.object(cog, "search_youtube") as search:
+            await self.play(cog, ctx, "ΜΠΑΛΑΝΤΑ χριστ")
+        search.assert_not_called()
+        self.assertEqual(cog.queues[ctx.guild.id][0]["url"], str(saved[0]))
+        self.assertIsNone(cog.find_saved(ctx.guild.id, "μπαλαντα rock"))
+        self.assertIsNone(cog.find_saved(ctx.guild.id + 1000, "μπαλαντα"))
+        self.assertIn("Η Μπαλάντα των Χριστουγέννων", await self.play(cog, ctx))
+
+    async def test_saved_name_cannot_leave_the_folder(self):
+        cog, ctx, vc = self.music()
+        for name in ("../../main", "/etc/passwd", "..", ".hidden", "a" * 300, "ω" * 300, "x\0y"):
+            await self.attach(cog, ctx, "x.mp3", query=name)
+        folder = pathlib.Path(sys.modules["cogs.Music"].MUSIC_DIR)
+        files = [p for p in folder.rglob("*") if p.is_file()]
+        self.assertEqual(len(files), 6)
+        self.assertTrue(all(p.parent == folder / str(ctx.guild.id) for p in files))
+        self.assertEqual(len(cog.saved_songs(ctx.guild.id)), 6)
+
+    async def test_songs_that_are_played_but_not_saved(self):
+        cog, ctx, vc = self.music()
+        await self.attach(cog, ctx, "song.mp3", data=b"first")
+        await self.attach(cog, ctx, "SONG.ogg", data=b"second")
+        await self.attach(cog, ctx, "jazz.mp3")
+        with patch("cogs.Music.MAX_SONG_BYTES", 2):
+            await self.attach(cog, ctx, "big.mp3")
+        with patch("cogs.Music.MAX_LIBRARY_BYTES", 6):
+            await self.attach(cog, ctx, "full.mp3")
+        with patch("pathlib.Path.write_bytes", side_effect=OSError("disk")):
+            await self.attach(cog, ctx, "disk.mp3")
+        self.assertEqual([p.read_bytes() for p in cog.saved_songs(ctx.guild.id)], [b"first"])
+        self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], ["http://discord/x"] * 5)
+        self.assertFalse(list(pathlib.Path(sys.modules["cogs.Music"].MUSIC_DIR).rglob(".*")))
+
+    async def test_mac_accents_and_full_names_are_found(self):
+        cog, ctx, vc = self.music()
+        await self.attach(cog, ctx, "x.mp3", title=unicodedata.normalize("NFD", "Μπαλάντα"))
+        for name in ("Boom", "Boom Boom"):
+            await self.attach(cog, ctx, "x.mp3", query=name)
+        for query, title in (("Μπαλάντα", "Μπαλάντα"), ("boom", "Boom"), ("boom boom", "Boom Boom")):
+            self.assertEqual(cog.find_saved(ctx.guild.id, query)["title"], title)
+
+    async def test_songs_saved_together_respect_the_limit(self):
+        cog, ctx, vc = self.music()
+
+        async def slow_disk(write, data):
+            await asyncio.sleep(0.01)
+            write(data)
+
+        with patch("cogs.Music.MAX_LIBRARY_BYTES", 6), patch("cogs.Music.asyncio.to_thread", slow_disk):
+            files = [NS(filename="x.mp3", size=5, read=AsyncMock(return_value=b"sound")) for _ in range(3)]
+            await asyncio.gather(*(cog.save_song(ctx, f, f"song {i}") for i, f in enumerate(files)))
+        self.assertLessEqual(len(cog.saved_songs(ctx.guild.id)), 1)
+
+    async def test_unsave(self):
+        cog, ctx, vc = self.music()
+        await self.attach(cog, ctx, "my song.mp3")
+        await self.play(cog, ctx, "my song")  # waits in the queue
+        await cog.unsave.callback(cog, ctx, name="my")
+        self.assertEqual(len(cog.saved_songs(ctx.guild.id)), 1)
+        await cog.unsave.callback(cog, ctx, name="My Song")
+        self.assertEqual(cog.saved_songs(ctx.guild.id), [])
+        self.assertEqual(cog.queues[ctx.guild.id], [])
+        ctx.permissions = discord.Permissions.none()
+        with self.assertRaises(commands.MissingPermissions):
+            for check in cog.unsave.checks:
+                check(ctx)
+
+    async def test_full_list_fits_in_a_message(self):
+        cog, ctx, vc = self.music()
+        for i in range(20):
+            await self.attach(cog, ctx, "x.mp3", query=f"{i:02}" + "w" * 80)
+        text = await self.play(cog, ctx)
+        self.assertLess(len(text), 2000)
+        self.assertIn("and 5 more", text)
 
     async def test_only_sound_files_are_played(self):
         cog, ctx, vc = self.music()

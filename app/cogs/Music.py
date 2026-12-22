@@ -4,9 +4,17 @@ import yt_dlp
 import asyncio
 import itertools
 import os
+import pathlib
+import re
 import time
+import unicodedata
 
 COOKIE_FILE = "./data/cookies.txt"
+
+# Mount a volume here, or saved songs are lost on every update
+MUSIC_DIR = "./music"
+MAX_SONG_BYTES = 25 * 1024**2
+MAX_LIBRARY_BYTES = 2 * 1024**3
 
 # What to type after !play, name, stream
 STATIONS = [
@@ -87,6 +95,73 @@ class Music(commands.Cog):
                 return {"url": url, "title": f"📻 {name}", "live": True}
         return None
 
+    @staticmethod
+    def words(text):
+        """Lowercase words without accents, so μπαλαντα finds Μπαλάντα"""
+        text = unicodedata.normalize("NFD", text.casefold().replace("_", " "))
+        return re.findall(r"\w+", "".join(c for c in text if not unicodedata.combining(c)))
+
+    @staticmethod
+    def saved_songs(guild_id):
+        folder = pathlib.Path(MUSIC_DIR, str(guild_id))
+        return sorted(p for p in folder.glob("*") if not p.name.startswith("."))
+
+    def find_saved(self, guild_id, query):
+        """Find the saved song whose name has every word of the query"""
+        wanted = self.words(query)
+        if not wanted or query.lower().startswith(("http://", "https://")):
+            return None
+        matches = [p for p in self.saved_songs(guild_id)
+                   if all(any(word.startswith(w) for word in self.words(p.stem)) for w in wanted)]
+        if not matches:
+            return None
+        path = min(matches, key=lambda p: (self.words(p.stem) != wanted, len(p.stem)))
+        return {"url": str(path), "title": path.stem, "file": True}
+
+    async def save_song(self, ctx, attachment, name):
+        """Keep an attached file for later. Returns the saved song, or None if it was not kept."""
+        extension = pathlib.Path(attachment.filename).suffix.lower()
+        # Macs send accents as separate characters, which the filter below would drop
+        name = unicodedata.normalize("NFC", name)
+        # The name becomes a file name, so keep only harmless characters
+        name = " ".join(re.sub(r"[^\w\s\-&'(),.]", " ", name.replace("_", " ")).split())[:60].strip(" .")
+        if not self.words(name) or not re.fullmatch(r"\.[a-z0-9]{1,5}", extension):
+            return None
+        if attachment.size > MAX_SONG_BYTES:
+            await ctx.send("ℹ️ Playing it, but it's too big to save (over 25 MB).")
+            return None
+        if self.find_station(name):
+            await ctx.send(f"ℹ️ Playing it, but not saving it: `{name}` is a radio station. "
+                           "Attach it again with another name after `!play`.")
+            return None
+
+        folder = pathlib.Path(MUSIC_DIR, str(ctx.guild.id))
+        temporary = folder / f".{next(self.requests)}"
+        try:
+            data = await attachment.read()
+            folder.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(temporary.write_bytes, data)
+            # Count after writing, so files saved at the same time see each other
+            used = sum(p.stat().st_size for p in pathlib.Path(MUSIC_DIR).rglob("*") if p.is_file())
+            if used > MAX_LIBRARY_BYTES:
+                await ctx.send("ℹ️ Playing it, but the library is full. `!unsave <name>` makes room.")
+                return None
+            # Nothing may await between this check and the rename, or a song could be overwritten
+            taken = next((p for p in self.saved_songs(ctx.guild.id) if self.words(p.stem) == self.words(name)), None)
+            if not taken:
+                path = temporary.rename(folder / f"{name}{extension}")
+        except (OSError, discord.DiscordException) as e:
+            print(f"Error saving song: {e}")
+            await ctx.send("⚠️ Playing it, but I couldn't save it.")
+            return None
+        finally:
+            temporary.unlink(missing_ok=True)
+        if taken:
+            await ctx.send(f"ℹ️ Playing it, but not saving it: there is already a song called **{taken.stem}**.")
+            return None
+        await ctx.send(f"💾 Saved. Next time, type `!play {name}`.")
+        return {"url": str(path), "title": name, "file": True}
+
     async def join_voice(self, ctx):
         if not ctx.author.voice:
             await ctx.send("❌ You must be in a voice channel.")
@@ -131,7 +206,9 @@ class Music(commands.Cog):
                 song = queue.pop(0)
 
             ffmpeg_opts = {
-                "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+                # ffmpeg refuses the reconnect options for a saved song
+                "before_options": ("-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+                                   if song["url"].startswith("http") else "")
                                   + (FILE_OPTIONS if song.get("file") else ""),
                 "options": "-vn"
             }
@@ -157,11 +234,11 @@ class Music(commands.Cog):
 
     @commands.command(
         aliases=["p", "radio"],
-        help="Play radio, a sound file you attach, or a YouTube song. Alone, it lists the stations.",
-        description="Plays radio, attached files and YouTube songs in the voice channel."
+        help="Play radio, a saved song or YouTube. Attach a sound file to play and save it. Alone, it lists everything.",
+        description="Plays radio, saved songs, attached files and YouTube songs in the voice channel."
     )
     async def play(self, ctx, *, query=None):
-        """Play a radio station, an attached file or a song from YouTube"""
+        """Play a radio station, an attached file, a saved song or a song from YouTube"""
         attachment = ctx.message.attachments[0] if ctx.message.attachments else None
         if attachment and not (attachment.content_type or "").startswith(("audio/", "video/")):
             if not query:
@@ -169,8 +246,12 @@ class Music(commands.Cog):
             attachment = None
         if not attachment and not query:
             lines = [f"{i}. `!play {key}` {name}" for i, (key, name, _) in enumerate(STATIONS, start=1)]
-            return await ctx.send("📻 **Radio**\n" + "\n".join(lines)
-                                  + "\n\n🎵 You can also attach a sound file, or add a song name or YouTube link.")
+            text = "📻 **Radio**\n" + "\n".join(lines)
+            if names := [p.stem for p in self.saved_songs(ctx.guild.id)]:
+                shown = names[:15]  # 60 characters each at most, to fit in one message
+                more = f"\n…and {len(names) - 15} more" if len(names) > 15 else ""
+                text += "\n\n💿 **Saved songs**\n" + "\n".join(shown) + more
+            return await ctx.send(text + "\n\n🎵 Attach a sound file to `!play` to play it and save it.")
         request = next(self.requests)
         connecting = ctx.voice_client is None
         if not await self.join_voice(ctx):
@@ -179,9 +260,13 @@ class Music(commands.Cog):
         queue = self.get_queue(guild_id)
 
         if attachment:
-            song = {"url": attachment.url, "title": attachment.filename, "file": True}
+            name = query or attachment.title or pathlib.Path(attachment.filename).stem
+            song = (await self.save_song(ctx, attachment, name)
+                    or {"url": attachment.url, "title": attachment.filename, "file": True})
         elif station := self.find_station(query):
             song = station
+        elif saved := self.find_saved(guild_id, query):
+            song = saved
         else:
             # yt-dlp blocks, so keep it off the event loop
             song = await asyncio.to_thread(self.search_youtube, query)
@@ -189,7 +274,7 @@ class Music(commands.Cog):
             return  # stopped or disconnected during the lookup
         if not song:
             await ctx.send("❌ Couldn't get that song. YouTube may be blocking the bot. "
-                           "Type `!play` to see the radio stations.")
+                           "Attach its sound file to `!play` and I'll keep it, or type `!play` for radio.")
             return await self.play_next(ctx)  # something may have been queued while connecting
         if connecting and song.get("live") and queue:
             return await self.play_next(ctx)  # something newer was chosen while connecting
@@ -210,6 +295,17 @@ class Music(commands.Cog):
             await ctx.send(f"📥 Queued: **{song['title']}**")
         else:
             await self.play_next(ctx)
+
+    @commands.command(help="Delete a saved song. Give its full name.")
+    @commands.has_permissions(manage_messages=True)
+    async def unsave(self, ctx, *, name):
+        for path in self.saved_songs(ctx.guild.id):
+            if self.words(path.stem) == self.words(name):
+                path.unlink()
+                queue = self.get_queue(ctx.guild.id)
+                queue[:] = [song for song in queue if song["url"] != str(path)]
+                return await ctx.send(f"🗑️ Deleted **{path.stem}**.")
+        await ctx.send("❌ No saved song has that exact name. Type `!play` to see them.")
 
     @commands.command(
         aliases=["s", "next"],

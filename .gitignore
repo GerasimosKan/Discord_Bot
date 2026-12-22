@@ -1,3 +1,4 @@
 .env
 Secret.txt
 app/.env
+app/music/
