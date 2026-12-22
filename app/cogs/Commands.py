@@ -15,6 +15,8 @@ class Commands(commands.Cog):
 
     # Revoke Command
     @commands.command(title="Revoke", description=f"Revoke channels messages")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
     async def revoke(self, ctx, limit: int):
         """Revokes a specified number of messages in the channel."""
         if not 1 <= limit <= 100:

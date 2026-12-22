@@ -27,7 +27,6 @@ class CustomHelp(commands.Cog):
                 color=discord.Color.blue(),
             )
 
-            cogs_desc = ""
             for cog in self.bot.cogs:
                 cogs_commands = [
                     command
@@ -36,12 +35,15 @@ class CustomHelp(commands.Cog):
                 ]
 
                 if cogs_commands:
-                    cogs_desc += f"**{cog} Commands:**\n"
-                    for command in cogs_commands:
-                        cogs_desc += f"`{prefix}{command.name}` - {command.help}\n"
-                    cogs_desc += "\n"
-
-            emb.add_field(name="Available Commands", value=cogs_desc, inline=False)
+                    # One field per cog: Discord rejects fields over 1024 characters
+                    emb.add_field(
+                        name=f"{cog} Commands",
+                        value="\n".join(
+                            f"`{prefix}{command.name}` - {command.help}"
+                            for command in cogs_commands
+                        ),
+                        inline=False,
+                    )
 
         elif len(args) == 1:
             command = self.bot.get_command(args[0])

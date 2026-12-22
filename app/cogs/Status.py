@@ -22,7 +22,11 @@ class Status(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
-        self.change_status.start()
+        # on_ready fires again after a reconnect, which clears the status
+        if not self.change_status.is_running():
+            self.change_status.start()
+        else:
+            self.change_status.restart()
 
 async def setup(bot):
     await bot.add_cog(Status(bot))

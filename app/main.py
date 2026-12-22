@@ -47,6 +47,8 @@ class MyBot(commands.Bot):
             await ctx.send("❗ Bad argument provided.")
         elif isinstance(original, commands.MissingPermissions):
             await ctx.send("❌ You don't have permissions for that command.")
+        elif isinstance(original, commands.NoPrivateMessage):
+            await ctx.send("❌ This command only works in a server.")
         elif isinstance(original, commands.BotMissingPermissions):
             await ctx.send("❌ I lack the required permissions to run that command.")
         elif isinstance(original, commands.CommandOnCooldown):
@@ -61,6 +63,8 @@ async def main():
     bot = MyBot()
     print("🔥 Starting bot...")
     token = os.getenv("DISCORD_TOKEN")
+    if not token:
+        sys.exit("❌ DISCORD_TOKEN is not set.")
     async with bot:
         await bot.start(token)
 if __name__ == "__main__":

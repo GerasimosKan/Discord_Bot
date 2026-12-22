@@ -4,5 +4,5 @@ flask
 requests
 aiohttp
 jsons
-yt-dlp[default]
+yt-dlp[default,deno]
 python-dotenv
