@@ -162,12 +162,12 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def test_radio_plays_now_and_gives_way_to_a_song(self):
         cog, ctx, vc = self.music("a", "b")
         await cog.play_next(ctx)
-        await self.bot.get_command("radio").callback(cog, ctx, 1)
+        await self.play(cog, ctx, "Rebel")
         await cog.play_next(ctx)
         ctx.message.attachments = [NS(url="file", filename="x.mp3", content_type="audio/mpeg")]
         await cog.play.callback(cog, ctx)
         await cog.play_next(ctx)
-        self.assertEqual([s.url for s in vc.played], ["a", STATIONS[0][1], "file"])
+        self.assertEqual([s.url for s in vc.played], ["a", STATIONS[3][2], "file"])
         self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], ["b"])
 
     async def test_short_file_is_not_reported_as_failed(self):
@@ -184,14 +184,139 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         cog, ctx, vc = self.music("a")
         vc.is_connected.return_value = False
         for number in (1, 2):
-            await self.bot.get_command("radio").callback(cog, ctx, number)
-        self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], [STATIONS[1][1], "a"])
+            await self.play(cog, ctx, str(number))
+        self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], [STATIONS[1][2], "a"])
 
-    async def test_radio_number_is_checked(self):
+    async def play(self, cog, ctx, query=None):
+        ctx.message.attachments = []
+        await cog.play.callback(cog, ctx, query=query)
+        return ctx.send.call_args.args[0] if ctx.send.call_args else None
+
+    async def test_play_alone_lists_every_station(self):
         cog, ctx, vc = self.music()
-        for number in (0, -1, len(STATIONS) + 1):
-            self.assertIn("Pick a number", await self.run_command(cog, ctx, "radio", number))
-        self.assertIn(f"{len(STATIONS)}. ", await self.run_command(cog, ctx, "radio"))
+        text = await self.play(cog, ctx)
+        self.assertTrue(all(f"`!play {key}`" in text for key, _, _ in STATIONS))
+        self.assertLess(len(text), 2000)
+        self.assertEqual(vc.played, [])
+
+    async def test_song_names_still_go_to_youtube(self):
+        cog, ctx, vc = self.music()
+        for query in ("rebel rebel", "0", "11", "metal songs"):
+            self.assertIsNone(cog.find_station(query))
+        with patch.object(cog, "search_youtube", return_value=None) as search:
+            self.assertIn("Couldn't get that song", await self.play(cog, ctx, "rebel rebel"))
+        search.assert_called_once_with("rebel rebel")
+
+    async def play_during_lookup(self, cog, ctx, during, found):
+        """Run `during` while !play is still waiting for YouTube"""
+        async def lookup(*_):
+            await during()
+            return found
+
+        with patch("cogs.Music.asyncio.to_thread", lookup):
+            await self.play(cog, ctx, "song")
+
+    async def test_stop_or_leave_cancels_a_lookup(self):
+        found = {"url": "song", "title": "song"}
+        for name in ("stop", "leave"):
+            cog, ctx, vc = self.music("a")
+            vc.disconnect = AsyncMock(side_effect=lambda *a, **k: setattr(ctx, "voice_client", None))
+            await cog.play_next(ctx)
+            await self.play_during_lookup(cog, ctx, lambda: self.run_command(cog, ctx, name), found)
+            self.assertEqual([s.url for s in vc.played], ["a"])
+            self.assertFalse(cog.queues.get(ctx.guild.id))
+
+    async def test_failed_lookup_still_plays_what_waits(self):
+        cog, ctx, vc = self.music()
+
+        async def queue_station():
+            cog.get_queue(ctx.guild.id).append(cog.find_station("1"))
+
+        await self.play_during_lookup(cog, ctx, queue_station, None)
+        self.assertEqual([s.url for s in vc.played], [STATIONS[0][2]])
+
+    async def test_older_song_waits_behind_newer_radio(self):
+        cog, ctx, vc = self.music()
+        await self.play_during_lookup(
+            cog, ctx, lambda: self.play(cog, ctx, "sfera"), {"url": "song", "title": "song"})
+        self.assertEqual([s.url for s in vc.played], [STATIONS[0][2]])
+        self.assertTrue(vc.is_playing())
+        self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], ["song"])
+
+    async def play_while_connecting(self, cog, ctx, during):
+        """Run `during` while `!play 1` is still joining the voice channel"""
+        vc, ctx.voice_client = ctx.voice_client, None
+
+        async def connect():
+            ctx.voice_client = vc
+            vc.is_connected.return_value = False
+            await during()
+            vc.is_connected.return_value = True
+
+        ctx.author.voice.channel.connect = connect
+        await self.play(cog, ctx, "1")
+
+    async def test_newest_station_wins_while_connecting(self):
+        cog, ctx, vc = self.music()
+        await self.play_while_connecting(cog, ctx, lambda: self.play(cog, ctx, "2"))
+        self.assertEqual([s.url for s in vc.played], [STATIONS[1][2]])
+
+    async def test_newer_file_beats_a_connecting_station(self):
+        cog, ctx, vc = self.music()
+
+        async def attach():
+            ctx.message.attachments = [NS(url="file", filename="x.mp3", content_type="audio/mpeg")]
+            await cog.play.callback(cog, ctx)
+
+        await self.play_while_connecting(cog, ctx, attach)
+        self.assertEqual([s.url for s in vc.played], ["file"])
+
+    async def test_stop_while_connecting(self):
+        for then, expected in ((None, []), ("2", [STATIONS[1][2]])):
+            cog, ctx, vc = self.music()
+
+            async def stop():
+                await self.run_command(cog, ctx, "stop")
+                if then:
+                    await self.play(cog, ctx, then)
+
+            await self.play_while_connecting(cog, ctx, stop)
+            self.assertEqual([s.url for s in vc.played], expected)
+
+    async def test_newer_song_replaces_an_older_radio(self):
+        cog, ctx, vc = self.music()
+        lookup_started, finish = asyncio.Event(), asyncio.Event()
+
+        async def lookup(*_):
+            lookup_started.set()
+            await finish.wait()
+            return {"url": "song", "title": "song"}
+
+        async def ask_for_song():
+            self.song_task = asyncio.create_task(self.play(cog, ctx, "song"))
+            await lookup_started.wait()
+
+        with patch("cogs.Music.asyncio.to_thread", lookup):
+            await self.play_while_connecting(cog, ctx, ask_for_song)
+            finish.set()
+            await self.song_task
+        await cog.play_next(ctx)
+        self.assertEqual([s.url for s in vc.played], [STATIONS[0][2], "song"])
+
+    async def test_same_station_again_beats_an_older_song(self):
+        cog, ctx, vc = self.music()
+        await self.play(cog, ctx, "1")
+
+        async def again():
+            await self.play(cog, ctx, "1")
+            await cog.play_next(ctx)
+
+        await self.play_during_lookup(cog, ctx, again, {"url": "song", "title": "song"})
+        self.assertTrue(vc.is_playing())
+        self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], ["song"])
+
+    async def test_radio_still_works_as_a_name(self):
+        self.assertIs(self.bot.get_command("radio"), self.bot.get_command("play"))
 
     async def test_only_sound_files_are_played(self):
         cog, ctx, vc = self.music()

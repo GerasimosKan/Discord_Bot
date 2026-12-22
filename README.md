@@ -9,7 +9,7 @@ Feel free to do both  :wink::upside_down_face:
 - Custom Status
 - Hand-made memes
 - New Help command
-- Play music from YouTube, attached sound files or radio (`!play`, `!radio`)
+- One `!play` command for radio, attached sound files and YouTube
 - Music controls: queue, pause, loop and volume
 - Welcomes new members and gives theme roles
 

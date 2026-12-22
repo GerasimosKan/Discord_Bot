@@ -2,22 +2,24 @@ import discord
 from discord.ext import commands
 import yt_dlp
 import asyncio
+import itertools
 import os
 import time
 
 COOKIE_FILE = "./data/cookies.txt"
 
+# What to type after !play, name, stream
 STATIONS = [
-    ("Sfera 102.2", "https://sfera.live24.gr/sfera4132"),
-    ("Easy 97.2", "https://stream.radiojar.com/cthtwxk5yvduv.mp3"),
-    ("My Radio 104.6", "https://streaming.myradio1046.fm/myradio1046"),
-    ("Rebel 105.2", "https://netradio.live24.gr/rebel1052"),
-    ("Πειρατικός 99.5", "https://shoutcast.k-planet.eu/9800/stream;"),
-    ("Greek Jazz Radio", "https://stream.newageradio.gr/listen/jazz/radio.mp3"),
-    ("SomaFM Groove Salad (chill)", "https://ice1.somafm.com/groovesalad-128-mp3"),
-    ("SomaFM Fluid (hip hop)", "https://ice1.somafm.com/fluid-128-mp3"),
-    ("SomaFM Underground 80s", "https://ice1.somafm.com/u80s-128-mp3"),
-    ("SomaFM Metal Detector", "https://ice1.somafm.com/metal-128-mp3"),
+    ("sfera", "Sfera 102.2", "https://sfera.live24.gr/sfera4132"),
+    ("easy", "Easy 97.2", "https://stream.radiojar.com/cthtwxk5yvduv.mp3"),
+    ("myradio", "My Radio 104.6", "https://streaming.myradio1046.fm/myradio1046"),
+    ("rebel", "Rebel 105.2", "https://netradio.live24.gr/rebel1052"),
+    ("peiratikos", "Πειρατικός 99.5", "https://shoutcast.k-planet.eu/9800/stream;"),
+    ("jazz", "Greek Jazz Radio", "https://stream.newageradio.gr/listen/jazz/radio.mp3"),
+    ("chill", "SomaFM Groove Salad (chill)", "https://ice1.somafm.com/groovesalad-128-mp3"),
+    ("hiphop", "SomaFM Fluid (hip hop)", "https://ice1.somafm.com/fluid-128-mp3"),
+    ("80s", "SomaFM Underground 80s", "https://ice1.somafm.com/u80s-128-mp3"),
+    ("metal", "SomaFM Metal Detector", "https://ice1.somafm.com/metal-128-mp3"),
 ]
 
 # Uploaded files are untrusted: playlist formats could make ffmpeg open internal addresses
@@ -26,6 +28,7 @@ FILE_OPTIONS = " -format_whitelist mp3,wav,ogg,flac,aac,mov,matroska"
 class Music(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.requests = itertools.count(1)
         self.queues = {}
         self.current = {}
         self.looping = set()
@@ -76,13 +79,26 @@ class Music(commands.Cog):
                 print(f"Error searching YouTube: {e}")
                 return None
 
+    @staticmethod
+    def find_station(query):
+        """Match a station by its list number or exact keyword, so song names still reach YouTube"""
+        for number, (key, name, url) in enumerate(STATIONS, start=1):
+            if query.strip().casefold() in (str(number), key):
+                return {"url": url, "title": f"📻 {name}", "live": True}
+        return None
+
     async def join_voice(self, ctx):
         if not ctx.author.voice:
             await ctx.send("❌ You must be in a voice channel.")
             return False
         if ctx.voice_client is None:
             self.reset(ctx.guild.id)
+            queue = self.get_queue(ctx.guild.id)
             await ctx.author.voice.channel.connect()
+            if self.queues.get(ctx.guild.id) is not queue:
+                # Stopped while connecting; only play what was asked for after that
+                await self.play_next(ctx)
+                return False
         return True
 
     def end_current(self, ctx):
@@ -140,58 +156,58 @@ class Music(commands.Cog):
             return
 
     @commands.command(
-        aliases=["p"],
-        help="Play a song from YouTube, or a sound file you attach.",
-        description="Searches YouTube and plays the best audio quality in the voice channel."
+        aliases=["p", "radio"],
+        help="Play radio, a sound file you attach, or a YouTube song. Alone, it lists the stations.",
+        description="Plays radio, attached files and YouTube songs in the voice channel."
     )
     async def play(self, ctx, *, query=None):
-        """Play a song from YouTube or an attached file"""
+        """Play a radio station, an attached file or a song from YouTube"""
         attachment = ctx.message.attachments[0] if ctx.message.attachments else None
         if attachment and not (attachment.content_type or "").startswith(("audio/", "video/")):
             if not query:
                 return await ctx.send("❌ That is not a sound file.")
             attachment = None
         if not attachment and not query:
-            return await ctx.send("❗ Add a song name, a YouTube link or a sound file.")
+            lines = [f"{i}. `!play {key}` {name}" for i, (key, name, _) in enumerate(STATIONS, start=1)]
+            return await ctx.send("📻 **Radio**\n" + "\n".join(lines)
+                                  + "\n\n🎵 You can also attach a sound file, or add a song name or YouTube link.")
+        request = next(self.requests)
+        connecting = ctx.voice_client is None
         if not await self.join_voice(ctx):
             return
+        guild_id = ctx.guild.id
+        queue = self.get_queue(guild_id)
 
         if attachment:
             song = {"url": attachment.url, "title": attachment.filename, "file": True}
+        elif station := self.find_station(query):
+            song = station
         else:
             # yt-dlp blocks, so keep it off the event loop
             song = await asyncio.to_thread(self.search_youtube, query)
+        if self.queues.get(guild_id) is not queue or not ctx.voice_client:
+            return  # stopped or disconnected during the lookup
         if not song:
-            return await ctx.send("❌ Couldn't find the song.")
+            await ctx.send("❌ Couldn't get that song. YouTube may be blocking the bot. "
+                           "Type `!play` to see the radio stations.")
+            return await self.play_next(ctx)  # something may have been queued while connecting
+        if connecting and song.get("live") and queue:
+            return await self.play_next(ctx)  # something newer was chosen while connecting
+        song["request"] = request
 
-        queue = self.get_queue(ctx.guild.id)
-        queue.append(song)
+        # Radio starts now, and gives way to a newer request because it never ends by itself
+        current = self.current.get(guild_id, {})
+        play_now = song.get("live") or (current.get("live") and current["request"] < request)
+        if play_now:
+            # Keep the waiting songs, but only one station
+            queue[:] = [song, *(s for s in queue if not s.get("live"))]
+        else:
+            queue.append(song)
 
-        if self.is_active(ctx.voice_client) and self.current.get(ctx.guild.id, {}).get("live"):
-            # Radio never ends by itself, so play the new song now
-            queue.insert(0, queue.pop())
+        if play_now and self.is_active(ctx.voice_client):
             self.end_current(ctx)
         elif self.is_active(ctx.voice_client) or not ctx.voice_client.is_connected():
             await ctx.send(f"📥 Queued: **{song['title']}**")
-        else:
-            await self.play_next(ctx)
-
-    @commands.command(help="List the radio stations, or play one by its number.")
-    async def radio(self, ctx, number: int = None):
-        if number is None:
-            lines = [f"{i}. {name}" for i, (name, _) in enumerate(STATIONS, start=1)]
-            return await ctx.send("📻 **Radio** (`!radio <number>`)\n" + "\n".join(lines))
-        if not 1 <= number <= len(STATIONS):
-            return await ctx.send(f"⚠️ Pick a number from 1 to {len(STATIONS)}.")
-        if not await self.join_voice(ctx):
-            return
-
-        name, url = STATIONS[number - 1]
-        # Keep the waiting songs, but only one station
-        queue = [s for s in self.get_queue(ctx.guild.id) if not s.get("live")]
-        self.queues[ctx.guild.id] = [{"url": url, "title": f"📻 {name}", "live": True}, *queue]
-        if self.is_active(ctx.voice_client):
-            self.end_current(ctx)
         else:
             await self.play_next(ctx)
 
