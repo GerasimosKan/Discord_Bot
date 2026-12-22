@@ -1,8 +1,10 @@
 """Run from the app folder: python -m unittest discover -s ../tests"""
 import asyncio
 import sys
+import threading
 import unittest
 from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -90,6 +92,33 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(asyncio.gather(playing, stopping), 5)
         self.assertEqual([c[0] for c in vc.method_calls if c[0] in ("play", "stop")], ["play", "stop"])
         self.assertEqual(cog.queues[ctx.guild.id], [])
+
+    async def test_play_only_opens_youtube(self):
+        hits = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.end_headers()
+            do_HEAD = do_GET
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/song.mp3"
+        song = await asyncio.to_thread(self.bot.get_cog("Music").search_youtube, url)
+        self.assertIsNone(song)
+        self.assertEqual(hits, [])
+
+    async def test_afk_timeout_is_per_server(self):
+        cog = self.bot.get_cog("AutoAFK")
+        ctx = MagicMock(send=AsyncMock(), guild=NS(id=1))
+        await cog.set_timeout.callback(cog, ctx, 30)
+        await cog.set_timeout.callback(cog, ctx, 10**12)
+        self.assertEqual((cog.get_timeout(1), cog.get_timeout(2)), (30, 5))
 
 
 if __name__ == "__main__":

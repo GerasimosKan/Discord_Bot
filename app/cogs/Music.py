@@ -25,7 +25,8 @@ class Music(commands.Cog):
         ydl_opts = {
             "format": "bestaudio/best",
             "noplaylist": True,
-            "default_search": "ytsearch",
+            # Any other site would let users make the server open internal addresses
+            "allowed_extractors": ["youtube.*"],
             "quiet": True,
             "ignoreerrors": True,
             "skip_download": True,
@@ -33,6 +34,9 @@ class Music(commands.Cog):
         # yt-dlp fails if the cookie file's folder does not exist
         if os.path.exists(COOKIE_FILE):
             ydl_opts["cookiefile"] = COOKIE_FILE
+
+        if not query.lower().startswith(("http://", "https://")):
+            query = f"ytsearch1:{query}"
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             try:

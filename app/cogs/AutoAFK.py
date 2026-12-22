@@ -7,10 +7,13 @@ import discord
 class AutoAFK(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.afk_timeout = 5  # minutes
+        self.afk_timeouts: dict[int, int] = {}  # guild id -> minutes
         # (guild id, member id) -> when they muted
         self.muted_users: dict[tuple[int, int], datetime] = {}
         self.afk_check.start()
+
+    def get_timeout(self, guild_id: int) -> int:
+        return self.afk_timeouts.get(guild_id, 5)
 
     def cog_unload(self):
         self.afk_check.cancel()
@@ -36,10 +39,10 @@ class AutoAFK(commands.Cog):
     @tasks.loop(minutes=1)
     async def afk_check(self):
         now = discord.utils.utcnow()
-        threshold = timedelta(minutes=self.afk_timeout)
 
         for key, muted_time in list(self.muted_users.items()):
-            if now - muted_time < threshold:
+            timeout = self.get_timeout(key[0])
+            if now - muted_time < timedelta(minutes=timeout):
                 continue
             # Skip anyone who unmuted while an earlier move was running
             if self.muted_users.get(key) != muted_time:
@@ -56,17 +59,18 @@ class AutoAFK(commands.Cog):
                 await member.move_to(guild.afk_channel)
                 if guild.system_channel:
                     await guild.system_channel.send(
-                        f"{member.mention} was moved to AFK for being muted over {self.afk_timeout} minutes."
+                        f"{member.mention} was moved to AFK for being muted over {timeout} minutes."
                     )
             except discord.HTTPException as e:
                 print(f"AFK move failed for {member.display_name}: {e}")
 
     @commands.command(name="set_afk_timeout")
+    @commands.guild_only()
     @commands.has_permissions(administrator=True)
     async def set_timeout(self, ctx: commands.Context, minutes: int):
-        if minutes < 1:
-            return await ctx.send("Timeout must be at least 1 minute.")
-        self.afk_timeout = minutes
+        if not 1 <= minutes <= 1440:
+            return await ctx.send("Timeout must be between 1 and 1440 minutes.")
+        self.afk_timeouts[ctx.guild.id] = minutes
         await ctx.send(f"AFK timeout set to **{minutes}** minutes for self-muted users.")
 
 async def setup(bot: commands.Bot):
