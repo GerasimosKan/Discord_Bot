@@ -12,6 +12,7 @@ import discord
 from discord.ext import commands
 
 sys.path.insert(0, ".")
+from cogs.Music import STATIONS
 from main import MyBot
 
 
@@ -157,6 +158,46 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.run_command(cog, ctx, "skip")
         await cog.play_next(ctx)
         self.assertEqual(vc.source.volume, 0.4)
+
+    async def test_radio_plays_now_and_gives_way_to_a_song(self):
+        cog, ctx, vc = self.music("a", "b")
+        await cog.play_next(ctx)
+        await self.bot.get_command("radio").callback(cog, ctx, 1)
+        await cog.play_next(ctx)
+        ctx.message.attachments = [NS(url="file", filename="x.mp3", content_type="audio/mpeg")]
+        await cog.play.callback(cog, ctx)
+        await cog.play_next(ctx)
+        self.assertEqual([s.url for s in vc.played], ["a", STATIONS[0][1], "file"])
+        self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], ["b"])
+
+    async def test_short_file_is_not_reported_as_failed(self):
+        cog, ctx, vc = self.music("a", "b")
+        cog.queues[ctx.guild.id][0]["file"] = True
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "loop")
+        vc.stop()
+        await cog.play_next(ctx)
+        self.assertFalse(any("Couldn't" in c.args[0] for c in ctx.send.call_args_list))
+        self.assertEqual([s.url for s in vc.played], ["a", "b"])
+
+    async def test_only_the_last_station_waits(self):
+        cog, ctx, vc = self.music("a")
+        vc.is_connected.return_value = False
+        for number in (1, 2):
+            await self.bot.get_command("radio").callback(cog, ctx, number)
+        self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], [STATIONS[1][1], "a"])
+
+    async def test_radio_number_is_checked(self):
+        cog, ctx, vc = self.music()
+        for number in (0, -1, len(STATIONS) + 1):
+            self.assertIn("Pick a number", await self.run_command(cog, ctx, "radio", number))
+        self.assertIn(f"{len(STATIONS)}. ", await self.run_command(cog, ctx, "radio"))
+
+    async def test_only_sound_files_are_played(self):
+        cog, ctx, vc = self.music()
+        ctx.message.attachments = [NS(url="x", filename="x.txt", content_type="text/plain")]
+        self.assertIn("not a sound file", await self.run_command(cog, ctx, "play"))
+        self.assertEqual(vc.played, [])
 
     async def test_play_only_opens_youtube(self):
         hits = []

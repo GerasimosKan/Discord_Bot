@@ -7,6 +7,22 @@ import time
 
 COOKIE_FILE = "./data/cookies.txt"
 
+STATIONS = [
+    ("Sfera 102.2", "https://sfera.live24.gr/sfera4132"),
+    ("Easy 97.2", "https://stream.radiojar.com/cthtwxk5yvduv.mp3"),
+    ("My Radio 104.6", "https://streaming.myradio1046.fm/myradio1046"),
+    ("Rebel 105.2", "https://netradio.live24.gr/rebel1052"),
+    ("Πειρατικός 99.5", "https://shoutcast.k-planet.eu/9800/stream;"),
+    ("Greek Jazz Radio", "https://stream.newageradio.gr/listen/jazz/radio.mp3"),
+    ("SomaFM Groove Salad (chill)", "https://ice1.somafm.com/groovesalad-128-mp3"),
+    ("SomaFM Fluid (hip hop)", "https://ice1.somafm.com/fluid-128-mp3"),
+    ("SomaFM Underground 80s", "https://ice1.somafm.com/u80s-128-mp3"),
+    ("SomaFM Metal Detector", "https://ice1.somafm.com/metal-128-mp3"),
+]
+
+# Uploaded files are untrusted: playlist formats could make ffmpeg open internal addresses
+FILE_OPTIONS = " -format_whitelist mp3,wav,ogg,flac,aac,mov,matroska"
+
 class Music(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -60,12 +76,23 @@ class Music(commands.Cog):
                 print(f"Error searching YouTube: {e}")
                 return None
 
-    async def play_next(self, ctx):
-        ffmpeg_opts = {
-            "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-            "options": "-vn"
-        }
+    async def join_voice(self, ctx):
+        if not ctx.author.voice:
+            await ctx.send("❌ You must be in a voice channel.")
+            return False
+        if ctx.voice_client is None:
+            self.reset(ctx.guild.id)
+            await ctx.author.voice.channel.connect()
+        return True
 
+    def end_current(self, ctx):
+        """End the current song; discord.py then calls play_next."""
+        # Forget the song so loop does not bring it back
+        self.current.pop(ctx.guild.id, None)
+        self.looping.discard(ctx.guild.id)
+        ctx.voice_client.stop()
+
+    async def play_next(self, ctx):
         guild_id = ctx.guild.id
         # Nothing may await between the checks and vc.play, or two songs could start at once
         while True:
@@ -77,7 +104,8 @@ class Music(commands.Cog):
             if song and time.monotonic() - song["started"] < 3:
                 # ffmpeg reports a refused link only by ending at once
                 self.looping.discard(guild_id)
-                await ctx.send(f"⚠️ Couldn't play **{song['title']}**. YouTube may be blocking the bot.")
+                if not song.get("file"):  # an attached clip can really be this short
+                    await ctx.send(f"⚠️ Couldn't play **{song['title']}**. The link may be dead or blocked.")
                 continue
             repeat = song is not None and guild_id in self.looping
             if not repeat:
@@ -86,6 +114,11 @@ class Music(commands.Cog):
                     return
                 song = queue.pop(0)
 
+            ffmpeg_opts = {
+                "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+                                  + (FILE_OPTIONS if song.get("file") else ""),
+                "options": "-vn"
+            }
             try:
                 source = discord.PCMVolumeTransformer(
                     discord.FFmpegPCMAudio(song["url"], **ffmpeg_opts),
@@ -108,27 +141,57 @@ class Music(commands.Cog):
 
     @commands.command(
         aliases=["p"],
-        help="Play or Search a song.",
+        help="Play a song from YouTube, or a sound file you attach.",
         description="Searches YouTube and plays the best audio quality in the voice channel."
     )
-    async def play(self, ctx, *, query):
-        """Play a song from YouTube"""
-        if not ctx.author.voice:
-            return await ctx.send("❌ You must be in a voice channel.")
-        if ctx.voice_client is None:
-            self.reset(ctx.guild.id)
-            await ctx.author.voice.channel.connect()
+    async def play(self, ctx, *, query=None):
+        """Play a song from YouTube or an attached file"""
+        attachment = ctx.message.attachments[0] if ctx.message.attachments else None
+        if attachment and not (attachment.content_type or "").startswith(("audio/", "video/")):
+            if not query:
+                return await ctx.send("❌ That is not a sound file.")
+            attachment = None
+        if not attachment and not query:
+            return await ctx.send("❗ Add a song name, a YouTube link or a sound file.")
+        if not await self.join_voice(ctx):
+            return
 
-        # yt-dlp blocks, so keep it off the event loop
-        song = await asyncio.to_thread(self.search_youtube, query)
+        if attachment:
+            song = {"url": attachment.url, "title": attachment.filename, "file": True}
+        else:
+            # yt-dlp blocks, so keep it off the event loop
+            song = await asyncio.to_thread(self.search_youtube, query)
         if not song:
             return await ctx.send("❌ Couldn't find the song.")
 
         queue = self.get_queue(ctx.guild.id)
         queue.append(song)
 
-        if self.is_active(ctx.voice_client):
+        if self.is_active(ctx.voice_client) and self.current.get(ctx.guild.id, {}).get("live"):
+            # Radio never ends by itself, so play the new song now
+            queue.insert(0, queue.pop())
+            self.end_current(ctx)
+        elif self.is_active(ctx.voice_client) or not ctx.voice_client.is_connected():
             await ctx.send(f"📥 Queued: **{song['title']}**")
+        else:
+            await self.play_next(ctx)
+
+    @commands.command(help="List the radio stations, or play one by its number.")
+    async def radio(self, ctx, number: int = None):
+        if number is None:
+            lines = [f"{i}. {name}" for i, (name, _) in enumerate(STATIONS, start=1)]
+            return await ctx.send("📻 **Radio** (`!radio <number>`)\n" + "\n".join(lines))
+        if not 1 <= number <= len(STATIONS):
+            return await ctx.send(f"⚠️ Pick a number from 1 to {len(STATIONS)}.")
+        if not await self.join_voice(ctx):
+            return
+
+        name, url = STATIONS[number - 1]
+        # Keep the waiting songs, but only one station
+        queue = [s for s in self.get_queue(ctx.guild.id) if not s.get("live")]
+        self.queues[ctx.guild.id] = [{"url": url, "title": f"📻 {name}", "live": True}, *queue]
+        if self.is_active(ctx.voice_client):
+            self.end_current(ctx)
         else:
             await self.play_next(ctx)
 
@@ -140,10 +203,7 @@ class Music(commands.Cog):
     async def skip(self, ctx):
         """Skip the current song."""
         if self.is_active(ctx.voice_client):
-            # Forget the song so loop does not bring it back
-            self.current.pop(ctx.guild.id, None)
-            self.looping.discard(ctx.guild.id)
-            ctx.voice_client.stop()
+            self.end_current(ctx)
             await ctx.send("⏭️ Skipped.")
         else:
             await ctx.send("⚠️ Nothing is playing.")
