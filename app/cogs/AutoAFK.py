@@ -36,6 +36,17 @@ class AutoAFK(commands.Cog):
         else:
             self.muted_users.pop(key, None)
 
+    @commands.Cog.listener()
+    async def on_ready(self):
+        # Mutes and unmutes are missed while the bot is offline
+        now = discord.utils.utcnow()
+        self.muted_users = {
+            (guild.id, member.id): self.muted_users.get((guild.id, member.id), now)
+            for guild in self.bot.guilds if guild.afk_channel
+            for channel in (*guild.voice_channels, *guild.stage_channels) if channel != guild.afk_channel
+            for member in channel.members if not member.bot and member.voice and member.voice.self_mute
+        }
+
     @tasks.loop(minutes=1)
     async def afk_check(self):
         now = discord.utils.utcnow()
@@ -51,7 +62,7 @@ class AutoAFK(commands.Cog):
 
             guild = self.bot.get_guild(key[0])
             member = guild.get_member(key[1]) if guild else None
-            if not member or not member.voice or not guild.afk_channel:
+            if not member or not member.voice or not member.voice.self_mute or not guild.afk_channel:
                 continue
 
             # An uncaught error here would stop the loop for every server
@@ -64,14 +75,14 @@ class AutoAFK(commands.Cog):
             except discord.HTTPException as e:
                 print(f"AFK move failed for {member.display_name}: {e}")
 
-    @commands.command(name="set_afk_timeout")
+    @commands.command(name="set_afk_timeout", help="Set after how many muted minutes a member is moved to AFK.")
     @commands.guild_only()
     @commands.has_permissions(administrator=True)
     async def set_timeout(self, ctx: commands.Context, minutes: int):
         if not 1 <= minutes <= 1440:
             return await ctx.send("Timeout must be between 1 and 1440 minutes.")
         self.afk_timeouts[ctx.guild.id] = minutes
-        await ctx.send(f"AFK timeout set to **{minutes}** minutes for self-muted users.")
+        await ctx.send(f"AFK timeout set to **{minutes}** minutes for self-muted users, until the bot restarts.")
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(AutoAFK(bot))

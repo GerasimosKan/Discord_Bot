@@ -44,7 +44,7 @@ class MyBot(commands.Bot):
             return  # ignore unknown commands
         elif isinstance(original, commands.MissingRequiredArgument):
             await ctx.send(f"❗ Missing argument: `{original.param.name}`")
-        elif isinstance(original, commands.BadArgument):
+        elif isinstance(original, commands.UserInputError):
             await ctx.send("❗ Bad argument provided.")
         elif isinstance(original, commands.MissingPermissions):
             await ctx.send("❌ You don't have permissions for that command.")
@@ -61,6 +61,7 @@ class MyBot(commands.Bot):
             await ctx.send("⚠️ An unexpected error occurred. Check logs for details.")
 
 async def main():
+    discord.utils.setup_logging()  # bot.start does not do this, unlike bot.run
     bot = MyBot()
     print("🔥 Starting bot...")
     token = os.getenv("DISCORD_TOKEN")

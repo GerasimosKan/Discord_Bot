@@ -22,6 +22,12 @@ class Welcome(commands.Cog):
                 print("Channel or role not found.")
                 return
 
+            # First, so a failed picture or message cannot cost the member the role
+            try:
+                await member.add_roles(role)
+            except discord.HTTPException as e:
+                print(f"Could not give the welcome role to {member.display_name}: {e}")
+
             # Load base image
             img = Image.open("./images/id.jpg")
             
@@ -38,8 +44,8 @@ class Welcome(commands.Cog):
             
             # Process the image
             pfp = Image.open(BytesIO(avatar_data))
-            pfp = pfp.resize((178, 180))
-            img.paste(pfp, (119, 63))
+            pfp = pfp.convert("RGBA").resize((178, 180))
+            img.paste(pfp, (119, 63), pfp)
 
             # Save and send the image
             with BytesIO() as image_binary:
@@ -50,9 +56,6 @@ class Welcome(commands.Cog):
                     file=discord.File(image_binary, filename="MyID.jpg"),
                 )
 
-            # Add welcome role
-            await member.add_roles(role)
-            
         except discord.Forbidden:
             print(f"Missing permissions to welcome {member.display_name}")
         except discord.HTTPException as e:

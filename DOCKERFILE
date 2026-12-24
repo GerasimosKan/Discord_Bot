@@ -35,8 +35,14 @@ COPY --from=builder /usr/local/bin/ /usr/local/bin/
 # Copy the application code
 COPY . .
 
+# Without this, Python holds back prints and errors, so they never reach the logs
+ENV PYTHONUNBUFFERED=1
+
 # The bot loads ./cogs and ./images relative to its own folder
 WORKDIR /app/app
+
+# Python ignores the default stop signal here, so the bot would be killed instead of closing
+STOPSIGNAL SIGINT
 
 # Set the entrypoint to your bot's main script
 CMD ["python", "main.py"]

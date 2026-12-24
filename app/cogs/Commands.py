@@ -38,10 +38,11 @@ class Commands(commands.Cog):
         title="Purge",
         description="Purges channel messages"
     )
+    @commands.guild_only()
     async def purge(self, ctx, amount: int = 13):
         """Purges a specified number of messages, without exceeding the requested amount."""
         try:
-            if not ctx.author.guild_permissions.manage_messages:
+            if not ctx.permissions.manage_messages:
                 await ctx.send(
                     f":no_entry_sign: {ctx.author.mention}, you do not have permission to use this command."
                 )
@@ -55,12 +56,10 @@ class Commands(commands.Cog):
             await asyncio.sleep(1)
             deleted_messages = await ctx.channel.purge(limit=amount + 1)
 
-            confirmation_message = await ctx.send(
-                f":white_check_mark: {ctx.author.mention}, successfully purged {len(deleted_messages) - 1} messages! :wastebasket:"
+            await ctx.send(
+                f":white_check_mark: {ctx.author.mention}, successfully purged {len(deleted_messages) - 1} messages! :wastebasket:",
+                delete_after=3,
             )
-
-            await asyncio.sleep(3)
-            await confirmation_message.delete()
 
         except discord.DiscordException as e:
             await ctx.send(f":x: An error occurred: {str(e)}")
@@ -87,8 +86,8 @@ class Commands(commands.Cog):
                         await ctx.send("Failed to download avatar image.")
                         return
 
-            pfp = pfp.resize((178, 180))
-            img.paste(pfp, (119, 63))
+            pfp = pfp.convert("RGBA").resize((178, 180))
+            img.paste(pfp, (119, 63), pfp)
             
             # Save to bytes instead of file
             with BytesIO() as image_binary:
@@ -119,8 +118,8 @@ class Commands(commands.Cog):
                         await ctx.send("Failed to download avatar image.")
                         return
 
-            pfp = pfp.resize((200, 200))
-            img.paste(pfp, (430, 253))
+            pfp = pfp.convert("RGBA").resize((200, 200))
+            img.alpha_composite(pfp, (430, 253))
             
             # Save to bytes instead of file
             with BytesIO() as image_binary:

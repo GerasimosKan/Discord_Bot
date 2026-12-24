@@ -23,8 +23,18 @@ Feel free to do both  :wink::upside_down_face:
 
 ## :rocket: Deployment
 
-Just run the command 
-> docker build -t elas_app:latest . && docker run -d -p 8949:8949 --restart always --name elas-app-container elas_app:latest
+1. Copy `app/.env.example` to `app/.env` and fill in your bot token. Never commit `app/.env`.
+2. In the Discord Developer Portal, under **Bot**, turn on **Server Members Intent** and **Message Content Intent**. The bot cannot start without them.
+3. Run the command
+
+```
+docker build -f DOCKERFILE -t elas_app:latest . && docker run -d --env-file app/.env -p 8080:8080 -v elas-music:/app/app/music --restart always --name elas-app-container elas_app:latest
+```
+
+| Variable | Needed | Meaning |
+| --- | --- | --- |
+| `DISCORD_TOKEN` | yes | Your bot token from the Discord Developer Portal |
+| `DASHBOARD_PORT` | no | Port of the web page, 8080 if not set. Change `-p` to match |
 
 
 ## :desktop_computer: Built with

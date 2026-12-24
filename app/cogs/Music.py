@@ -37,6 +37,7 @@ class Music(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.requests = itertools.count(1)
+        self.connecting = set()
         self.queues = {}
         self.current = {}
         self.looping = set()
@@ -64,6 +65,8 @@ class Music(commands.Cog):
         ydl_opts = {
             "format": "bestaudio/best",
             "noplaylist": True,
+            # Only the first song is used; a channel link would otherwise look up thousands
+            "playlist_items": "1",
             # Any other site would let users make the server open internal addresses
             "allowed_extractors": ["youtube.*"],
             "quiet": True,
@@ -166,22 +169,39 @@ class Music(commands.Cog):
         if not ctx.author.voice:
             await ctx.send("❌ You must be in a voice channel.")
             return False
+        vc = ctx.voice_client
+        if vc and not vc.is_connected() and ctx.guild.id not in self.connecting:
+            # discord.py may still be reconnecting, and replacing its client now would break the new one
+            await ctx.send("⚠️ I lost the voice connection. Try again in a minute. "
+                           "If it still fails, type `!leave` and then `!play`.")
+            return False
         if ctx.voice_client is None:
             self.reset(ctx.guild.id)
             queue = self.get_queue(ctx.guild.id)
-            await ctx.author.voice.channel.connect()
+            self.connecting.add(ctx.guild.id)
+            try:
+                await ctx.author.voice.channel.connect()
+            finally:
+                self.connecting.discard(ctx.guild.id)
             if self.queues.get(ctx.guild.id) is not queue:
                 # Stopped while connecting; only play what was asked for after that
                 await self.play_next(ctx)
                 return False
+        elif (ctx.voice_client.is_connected() and ctx.voice_client.channel != ctx.author.voice.channel
+              and all(member.bot for member in ctx.voice_client.channel.members)):
+            # Nobody is listening there any more
+            await ctx.voice_client.move_to(ctx.author.voice.channel)
         return True
 
     def end_current(self, ctx):
-        """End the current song; discord.py then calls play_next."""
+        """End the current song. Call play_next afterwards: after a voice drop discord.py may not."""
         # Forget the song so loop does not bring it back
         self.current.pop(ctx.guild.id, None)
         self.looping.discard(ctx.guild.id)
+        source = ctx.voice_client.source
         ctx.voice_client.stop()
+        # Ends ffmpeg, or a stalled stream would hold up the next song
+        source.cleanup()
 
     async def play_next(self, ctx):
         guild_id = ctx.guild.id
@@ -262,7 +282,7 @@ class Music(commands.Cog):
         if attachment:
             name = query or attachment.title or pathlib.Path(attachment.filename).stem
             song = (await self.save_song(ctx, attachment, name)
-                    or {"url": attachment.url, "title": attachment.filename, "file": True})
+                    or {"url": attachment.url, "title": attachment.filename[:100], "file": True})
         elif station := self.find_station(query):
             song = station
         elif saved := self.find_saved(guild_id, query):
@@ -291,6 +311,7 @@ class Music(commands.Cog):
 
         if play_now and self.is_active(ctx.voice_client):
             self.end_current(ctx)
+            await self.play_next(ctx)
         elif self.is_active(ctx.voice_client) or not ctx.voice_client.is_connected():
             await ctx.send(f"📥 Queued: **{song['title']}**")
         else:
@@ -317,12 +338,14 @@ class Music(commands.Cog):
         if self.is_active(ctx.voice_client):
             self.end_current(ctx)
             await ctx.send("⏭️ Skipped.")
+            await self.play_next(ctx)
         else:
             await ctx.send("⚠️ Nothing is playing.")
 
     @commands.command(aliases=["q"], help="Show the songs that are waiting.")
     async def queue(self, ctx):
-        queue = self.get_queue(ctx.guild.id)
+        # A moderator can disconnect the bot, which leaves the old queue behind
+        queue = self.get_queue(ctx.guild.id) if ctx.voice_client else []
         if not queue:
             return await ctx.send("📭 The queue is empty.")
         lines = [f"{i}. {song['title']}" for i, song in enumerate(queue[:10], start=1)]
@@ -388,6 +411,8 @@ class Music(commands.Cog):
             self.reset(ctx.guild.id)
             ctx.voice_client.stop()
             await ctx.send("⏹️ Stopped and cleared queue.")
+        else:
+            await ctx.send("⚠️ Nothing is playing.")
 
     @commands.command(
         aliases=["dc", "disconnect", "bye"],
@@ -398,7 +423,11 @@ class Music(commands.Cog):
         """Disconnect the bot from the voice channel."""
         if ctx.voice_client:
             self.reset(ctx.guild.id)
-            await ctx.voice_client.disconnect()
+            if not ctx.voice_client.is_connected():
+                # Leaving halfway through connecting would strand the bot in the channel
+                await asyncio.to_thread(ctx.voice_client.wait_until_connected, 10)
+            if ctx.voice_client:
+                await ctx.voice_client.disconnect()
             await ctx.send("👋 Left the voice channel.")
         else:
             await ctx.send("❌ Not in a voice channel.")

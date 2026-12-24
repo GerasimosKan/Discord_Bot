@@ -8,12 +8,14 @@ import threading
 import unicodedata
 import unittest
 from datetime import timedelta
+from io import BytesIO
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 from discord.ext import commands
+from PIL import Image
 
 sys.path.insert(0, ".")
 from cogs.Music import STATIONS
@@ -48,6 +50,72 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             for check in self.bot.get_command("revoke").checks:
                 check(ctx)
 
+    async def test_purge_only_works_in_a_server(self):
+        with self.assertRaises(commands.NoPrivateMessage):
+            for check in self.bot.get_command("purge").checks:
+                check(MagicMock(guild=None))
+
+    async def test_every_command_has_help(self):
+        self.assertEqual([c.name for c in self.bot.commands if not c.help], [])
+
+    async def test_purge_follows_channel_permissions(self):
+        for allowed in (False, True):
+            ctx = MagicMock(send=AsyncMock(), permissions=discord.Permissions(manage_messages=allowed))
+            ctx.author.guild_permissions = discord.Permissions(manage_messages=not allowed)
+            ctx.channel.purge = AsyncMock(return_value=[1, 2])
+            cog = self.bot.get_cog("Commands")
+            with patch("cogs.Commands.asyncio.sleep", AsyncMock()):
+                await cog.purge.callback(cog, ctx, 1)
+            self.assertEqual(ctx.channel.purge.await_count, int(allowed))
+
+    async def test_stray_quote_is_not_an_unexpected_error(self):
+        ctx = MagicMock(send=AsyncMock())
+        await self.bot.on_command_error(ctx, commands.ExpectedClosingQuoteError('"'))
+        self.assertIn("Bad argument", ctx.send.call_args.args[0])
+
+    async def test_transparent_avatar_keeps_the_picture_behind_it(self):
+        avatar = BytesIO()
+        Image.new("RGBA", (64, 64), (0, 0, 0, 0)).save(avatar, "PNG")
+        response = MagicMock(status=200, read=AsyncMock(return_value=avatar.getvalue()))
+        session = MagicMock()
+        session.__aenter__ = AsyncMock(return_value=session)
+        session.get.return_value.__aenter__ = AsyncMock(return_value=response)
+        sent = []
+
+        async def send(*args, file):
+            sent.append(Image.open(BytesIO(file.fp.read())).convert("RGBA"))
+
+        member = MagicMock(add_roles=AsyncMock())
+        member.guild.roles = [NS(id=sys.modules["cogs.Welcome"].Role_ID)]
+        self.bot.get_channel = lambda _: NS(send=send)
+        cog, ctx = self.bot.get_cog("Commands"), MagicMock(send=send)
+        with patch("aiohttp.ClientSession", return_value=session):
+            await cog.my_id.callback(cog, ctx)
+            await cog.certificate.callback(cog, ctx)
+            await self.bot.get_cog("Welcome").on_member_join(member)
+        for picture, spot in zip(sent, ((200, 150), (530, 350), (200, 150)), strict=True):
+            self.assertGreater(min(picture.getpixel(spot)), 200)
+
+    async def test_welcome_role_survives_a_failed_picture(self):
+        member = MagicMock(add_roles=AsyncMock())
+        role = NS(id=sys.modules["cogs.Welcome"].Role_ID)
+        member.guild.roles = [role]
+        self.bot.get_channel = lambda _: MagicMock()
+        with patch("aiohttp.ClientSession", side_effect=OSError("down")):
+            await self.bot.get_cog("Welcome").on_member_join(member)
+        member.add_roles.assert_awaited_once_with(role)
+
+    async def test_dashboard_opens_before_login(self):
+        self.assertIsNone(self.bot.user)
+        page = self.bot.get_cog("Dashboard").flask_app.test_client().get("/")
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn(b"/static/", page.data)
+
+    async def test_stop_answers_when_not_connected(self):
+        cog, ctx, vc = self.music()
+        ctx.voice_client = None
+        self.assertIn("Nothing is playing", await self.run_command(cog, ctx, "stop"))
+
     async def test_help_fits_discord_limits(self):
         ctx = MagicMock(send=AsyncMock())
         cog = self.bot.get_cog("CustomHelp")
@@ -73,6 +141,27 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await cog.afk_check.coro(cog)
         member.move_to.assert_awaited_once_with(afk)
 
+    async def test_mutes_are_read_again_after_a_reconnect(self):
+        cog, afk = self.bot.get_cog("AutoAFK"), NS(members=[])
+        muted, talking = (NS(id=i, bot=False, voice=NS(self_mute=i == 1)) for i in (1, 2))
+        guild = NS(id=1, afk_channel=afk, voice_channels=[afk, NS(members=[muted, talking])], stage_channels=[])
+        long_ago = discord.utils.utcnow() - timedelta(hours=1)
+        cog.muted_users = {(1, 2): long_ago}
+        with patch.object(type(self.bot), "guilds", [guild]):
+            await cog.on_ready()
+            self.assertEqual(list(cog.muted_users), [(1, 1)])
+            cog.muted_users[(1, 1)] = long_ago
+            await cog.on_ready()
+        self.assertEqual(cog.muted_users, {(1, 1): long_ago})
+
+    async def test_unmuted_member_is_never_moved(self):
+        cog = self.bot.get_cog("AutoAFK")
+        member = MagicMock(voice=NS(self_mute=False), move_to=AsyncMock())
+        self.bot.get_guild = lambda _: MagicMock(get_member=lambda _: member)
+        cog.muted_users = {(1, 2): discord.utils.utcnow() - timedelta(hours=1)}
+        await cog.afk_check.coro(cog)
+        member.move_to.assert_not_awaited()
+
     def music(self, *titles):
         """Music cog with a fake voice client that behaves like discord.py's"""
         cog, state = self.bot.get_cog("Music"), {"now": None}
@@ -91,9 +180,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         vc.is_paused.side_effect = lambda: state["now"] == "paused"
         ctx = MagicMock(send=AsyncMock(), voice_client=vc)
         ctx.guild.id = next(guild_ids)
+        vc.channel = ctx.author.voice.channel
         cog.queues[ctx.guild.id] = [{"url": t, "title": t} for t in titles]
         for name, fake in (("FFmpegPCMAudio", self.ffmpeg),
-                           ("PCMVolumeTransformer", lambda url, volume: NS(url=url, volume=volume))):
+                           ("PCMVolumeTransformer", lambda url, volume: NS(url=url, volume=volume, cleanup=MagicMock()))):
             patcher = patch(f"discord.{name}", fake)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -163,6 +253,52 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await cog.play_next(ctx)
         self.assertEqual(len(vc.played), 1)
 
+    async def test_skip_ends_a_stalled_stream(self):
+        cog, ctx, vc = self.music("a", "b")
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "skip")
+        vc.played[0].cleanup.assert_called_once_with()
+
+    async def test_follows_the_asker_out_of_an_empty_channel(self):
+        for listeners, moves in (([NS(bot=True)], 1), ([NS(bot=True), NS(bot=False)], 0)):
+            cog, ctx, vc = self.music()
+            vc.channel, vc.move_to = NS(members=listeners), AsyncMock()
+            await self.play(cog, ctx, "1")
+            self.assertEqual(vc.move_to.await_count, moves)
+            self.assertEqual(len(vc.played), 1)
+
+    async def test_play_explains_a_lost_connection(self):
+        cog, ctx, vc = self.music("waiting")
+        vc.is_connected.return_value = False
+        self.assertIn("!leave", await self.play(cog, ctx, "1"))
+        self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], ["waiting"])
+
+    async def test_next_song_starts_without_discord_calling_back(self):
+        cog, ctx, vc = self.music("a", "b")
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "skip")
+        await self.play(cog, ctx, "1")
+        self.assertEqual([s.url for s in vc.played], ["a", "b", STATIONS[0][2]])
+
+    async def test_leave_waits_for_the_connection(self):
+        cog, ctx, vc = self.music()
+        steps = []
+        vc.is_connected.return_value = False
+        vc.wait_until_connected.side_effect = lambda _: steps.append("connected")
+        vc.disconnect = AsyncMock(side_effect=lambda: steps.append("left"))
+        await self.run_command(cog, ctx, "leave")
+        self.assertEqual(steps, ["connected", "left"])
+
+    async def test_queue_is_empty_after_a_kick(self):
+        cog, ctx, vc = self.music("a")
+        ctx.voice_client = None
+        self.assertIn("empty", await self.run_command(cog, ctx, "queue"))
+
+    async def test_playlist_looks_up_one_song(self):
+        with patch("yt_dlp.YoutubeDL") as ydl:
+            self.bot.get_cog("Music").search_youtube("https://www.youtube.com/@x/videos")
+        self.assertEqual(ydl.call_args.args[0]["playlist_items"], "1")
+
     async def test_volume(self):
         cog, ctx, vc = self.music("a", "b")
         await cog.play_next(ctx)
@@ -197,6 +333,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def test_only_the_last_station_waits(self):
         cog, ctx, vc = self.music("a")
         vc.is_connected.return_value = False
+        cog.connecting.add(ctx.guild.id)
         for number in (1, 2):
             await self.play(cog, ctx, str(number))
         self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], [STATIONS[1][2], "a"])
