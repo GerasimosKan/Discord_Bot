@@ -712,6 +712,265 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.minutes_pass(cog, vc, 12)
         self.assertEqual(vc.disconnect.await_count, 2)
 
+    def clickable(self, *titles):
+        """Music cog whose messages have ids, with a listener who can click"""
+        cog, ctx, vc = self.music(*titles)
+        self.posts = {}
+
+        def send(text, **options):
+            post = NS(id=len(self.posts) + 1, content=text)
+            self.posts[post.id] = post
+            return post
+
+        ctx.send.side_effect = send
+        ctx.guild.voice_client = vc
+        ctx.invoke = lambda command, **options: command(ctx, **options)
+        listener = NS(bot=False, voice=ctx.author.voice)
+        vc.channel.members = [listener]
+
+        async def get_context(message):
+            self.assertIsInstance(message, NS)  # discord.py refuses the click itself
+            return ctx
+
+        self.bot.get_context = get_context
+        return cog, ctx, vc, listener
+
+    def button_click(self, ctx, message):
+        return MagicMock(guild=ctx.guild, guild_id=ctx.guild.id, message=self.posts[message], response=AsyncMock())
+
+    async def click(self, ctx, name, message, member, *values, **details):
+        """Click the way discord.py passes it on, and return what the click answered"""
+        kind = discord.ComponentType.select if values else discord.ComponentType.button
+        interaction = MagicMock(guild=ctx.guild, guild_id=ctx.guild.id, user=member,
+                                message=self.posts.get(message) or NS(id=message, content=""),
+                                data={"custom_id": name, "values": list(values)}, response=AsyncMock(), **details)
+        before = asyncio.all_tasks()
+        with self.assertNoLogs("discord.ui"):  # discord.py only logs errors in a click
+            self.bot._connection._view_store.dispatch_view(kind.value, name, interaction)
+            clicks = asyncio.all_tasks() - before
+            self.assertEqual(len(clicks), 1)
+            await asyncio.gather(*clicks)
+        return interaction.response
+
+    async def test_buttons_control_the_current_song(self):
+        cog, ctx, vc, listener = self.clickable("a", "b")
+        await cog.play_next(ctx)
+        self.assertEqual(len(ctx.send.call_args.kwargs["view"].children), 4)
+        edited = (await self.click(ctx, "music:pause", 1, listener)).edit_message
+        self.assertTrue(vc.is_paused())
+        edited.assert_awaited_once_with(content="⏸️ Paused: **a**")
+        await self.click(ctx, "music:pause", 1, listener)
+        self.assertTrue(vc.is_playing())
+        edited = (await self.click(ctx, "music:loop", 1, listener)).edit_message
+        edited.assert_awaited_once_with(content="🎶 Now playing: **a** 🔁")
+        edited = (await self.click(ctx, "music:loop", 1, listener)).edit_message
+        edited.assert_awaited_once_with(content="🎶 Now playing: **a**")
+        await self.click(ctx, "music:loop", 1, listener)
+        edited = (await self.click(ctx, "music:skip", 1, listener)).edit_message
+        edited.assert_awaited_once_with(content="⏭️ Skipped: **a**", view=None)
+        self.assertEqual([s.url for s in vc.played], ["a", "b"])
+        self.assertFalse(cog.looping)
+        cog.queues[ctx.guild.id] = [{"url": "c", "title": "c"}]
+        edited = (await self.click(ctx, "music:stop", 2, listener)).edit_message
+        edited.assert_awaited_once_with(content="⏹️ Stopped and cleared queue.", view=None)
+        await cog.play_next(ctx)
+        self.assertFalse(vc.is_playing())
+        self.assertEqual(len(vc.played), 2)
+
+    async def test_old_buttons_do_nothing_and_disappear(self):
+        cog, ctx, vc, listener = self.clickable("a", "b", "c")
+        await cog.play_next(ctx)
+        await self.click(ctx, "music:skip", 1, listener)
+        for name in ("pause", "skip", "loop", "stop"):  # as when two people click at once
+            edited = (await self.click(ctx, f"music:{name}", 1, listener)).edit_message
+            edited.assert_awaited_once_with(view=None)
+        self.assertEqual([s.url for s in vc.played], ["a", "b"])
+        self.assertTrue(vc.is_playing())
+        self.assertFalse(cog.looping)
+        ctx.guild.voice_client = None  # a moderator disconnected the bot
+        (await self.click(ctx, "music:skip", 2, listener)).edit_message.assert_awaited_once_with(view=None)
+
+    async def test_buttons_stay_with_a_repeating_song(self):
+        cog, ctx, vc, listener = self.clickable("a")
+        await cog.play_next(ctx)
+        await self.click(ctx, "music:loop", 1, listener)
+        cog.current[ctx.guild.id]["started"] -= 60
+        vc.stop()
+        await cog.play_next(ctx)
+        await self.click(ctx, "music:pause", 1, listener)
+        self.assertTrue(vc.is_paused())
+        self.assertEqual(ctx.send.await_count, 1)
+
+    async def test_only_listeners_can_click(self):
+        cog, ctx, vc, listener = self.clickable("a")
+        await cog.play_next(ctx)
+        for voice in (None, "another channel"):
+            answer = await self.click(ctx, "music:stop", 1, NS(bot=False, voice=voice))
+            self.assertIn("voice channel", answer.send_message.call_args.args[0])
+            self.assertTrue(answer.send_message.call_args.kwargs["ephemeral"])
+            self.assertTrue(vc.is_playing())
+
+    async def test_nowplaying_brings_the_buttons_back_down(self):
+        cog, ctx, vc, listener = self.clickable("a")
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "nowplaying")
+        await self.click(ctx, "music:pause", 2, listener)
+        self.assertTrue(vc.is_paused())
+        await self.click(ctx, "music:pause", 1, listener)
+        self.assertTrue(vc.is_paused())
+
+    async def test_menu_plays_what_was_picked(self):
+        cog, ctx, vc, listener = self.clickable()
+        await self.attach(cog, ctx, "x.mp3", query="My Song")
+        await self.play(cog, ctx)
+        menu = ctx.send.call_args.kwargs["view"].children[0]
+        self.assertEqual([o.value for o in menu.options], [key for key, _, _ in STATIONS] + ["My Song"])
+        ctx.message.attachments = []
+        ctx.author = NS(voice=None)  # the list was written by the bot, not by who picks
+        answer = await self.click(ctx, "music:play", 99, listener, "rebel")
+        answer.defer.assert_awaited_once_with()
+        self.assertIs(ctx.author, listener)
+        self.assertEqual(vc.played[-1].url, STATIONS[3][2])
+        await self.click(ctx, "music:play", 99, listener, "My Song")
+        self.assertEqual(vc.played[-1].url, str(cog.saved_songs(ctx.guild.id)[0]))
+
+    async def test_menu_fits_discord_limits(self):
+        cog, ctx, vc = self.music()
+        for i in range(20):
+            await self.attach(cog, ctx, "x.mp3", query=f"{i:02}" + "w" * 80)
+        # Copied in by hand; Discord refuses a menu that has the same entry twice
+        folder = cog.saved_songs(ctx.guild.id)[0].parent
+        for extension in ("mp3", "ogg"):
+            (folder / f"00.{extension}").write_bytes(b"")
+        await self.play(cog, ctx)
+        options = ctx.send.call_args.kwargs["view"].children[0].options
+        self.assertEqual(len({o.value for o in options}), len(options))
+        self.assertLessEqual(len(options), 25)
+        self.assertLessEqual(max(len(text) for o in options for text in (o.label, o.value)), 100)
+
+    async def test_song_files_that_do_not_fit_the_menu(self):
+        cog, ctx, vc = self.music()
+        await self.attach(cog, ctx, "x.mp3", query="My Song")
+        folder = cog.saved_songs(ctx.guild.id)[0].parent
+        for name in ("jazz", "1", "w" * 101):  # copied in by hand: a station, its number, too long
+            (folder / f"{name}.mp3").write_bytes(b"")
+        self.assertIn("w" * 101, await self.play(cog, ctx))
+        options = ctx.send.call_args.kwargs["view"].children[0].options
+        self.assertEqual([o.value for o in options[len(STATIONS):]], ["My Song"])
+
+    async def test_menu_refuses_in_private(self):
+        cog, ctx, vc, listener = self.clickable()
+        text, thread = MagicMock(), MagicMock(spec=discord.Thread)
+        nothing, writer = discord.Permissions.none(), discord.Permissions(send_messages=True)
+        in_threads = discord.Permissions(send_messages_in_threads=True)
+        for member, channel, permissions, works in (
+                (listener, text, nothing, False), (listener, thread, writer, False),
+                (NS(bot=False, voice=None), text, writer, False),
+                (listener, text, writer, True), (listener, thread, in_threads, True)):
+            ctx.message.attachments, vc.played[:] = [], []
+            answer = await self.click(ctx, "music:play", 99, member, "rebel", channel=channel, permissions=permissions)
+            self.assertEqual(len(vc.played), int(works))
+            self.assertEqual(answer.send_message.await_count, int(not works))
+            if not works:
+                self.assertTrue(answer.send_message.call_args.kwargs["ephemeral"])
+                ctx.send.assert_not_awaited()
+
+    async def test_typed_commands_post_the_new_state(self):
+        cog, ctx, vc, listener = self.clickable("a")
+        await cog.play_next(ctx)
+        for number, (name, line) in enumerate((
+                ("pause", "⏸️ Paused: **a**"), ("resume", "🎶 Now playing: **a**"),
+                ("loop", "🎶 Now playing: **a** 🔁"), ("loop", "🎶 Now playing: **a**")), start=2):
+            text = await self.run_command(cog, ctx, name)
+            self.assertEqual(text.splitlines()[-1], line)
+            # The post before it shows the old state, so its buttons must not work any more
+            old = await self.click(ctx, "music:pause", number - 1, listener)
+            old.edit_message.assert_awaited_once_with(view=None)
+        await self.click(ctx, "music:pause", 5, listener)
+        self.assertTrue(vc.is_paused())
+
+    async def test_commands_while_the_bot_is_leaving(self):
+        cog, ctx, vc = self.music("a")
+        await cog.play_next(ctx)
+        cog.reset(ctx.guild.id)  # !leave does this first; the sound stops a moment later
+        for name in ("pause", "resume", "nowplaying"):
+            self.assertIn("Nothing is playing", await self.run_command(cog, ctx, name))
+
+    async def test_commands_after_a_kick(self):
+        cog, ctx, vc = self.music("a", "b")
+        await cog.play_next(ctx)
+        await self.run_command(cog, ctx, "loop")
+        ctx.voice_client = None
+        for name in ("loop", "pause", "nowplaying", "skip", "stop"):
+            self.assertIn("Nothing is playing", await self.run_command(cog, ctx, name))
+
+    async def test_skip_goes_on_when_its_answer_fails(self):
+        cog, ctx, vc, listener = self.clickable("a", "b")
+        await cog.play_next(ctx)
+        click = self.button_click(ctx, 1)
+        click.response.edit_message.side_effect = OSError("too late")
+        with self.assertRaises(OSError):
+            await cog.controls.skip.callback(click)
+        self.assertEqual([s.url for s in vc.played], ["a", "b"])
+
+    async def test_newest_buttons_work_when_a_song_repeats_meanwhile(self):
+        cog, ctx, vc, listener = self.clickable("a")
+        await cog.play_next(ctx)
+        await self.click(ctx, "music:loop", 1, listener)
+
+        send = ctx.send.side_effect
+
+        async def slow_send(*args, **kwargs):
+            post = send(*args, **kwargs)
+            cog.current[ctx.guild.id]["started"] -= 60
+            vc.stop()
+            await cog.play_next(ctx)
+            return post
+
+        ctx.send.side_effect = slow_send
+        await self.run_command(cog, ctx, "nowplaying")
+        await self.click(ctx, "music:pause", 2, listener)
+        self.assertTrue(vc.is_paused())
+
+    async def test_buttons_work_while_discord_slows_the_bot_down(self):
+        """After a few quick posts, sending returns seconds after people see the post"""
+        cog, ctx, vc, listener = self.clickable("a", "b", "c")
+        await cog.play_next(ctx)
+        send, sent = ctx.send.side_effect, {2: asyncio.Event(), 3: asyncio.Event()}
+
+        async def slow_send(*args, **kwargs):
+            post = send(*args, **kwargs)
+            await sent[post.id].wait()
+            return post
+
+        ctx.send.side_effect = slow_send
+        waiting = []
+        for command in (cog.controls.skip.callback(self.button_click(ctx, 1)), self.run_command(cog, ctx, "nowplaying")):
+            waiting.append(asyncio.create_task(command))
+            await asyncio.sleep(0.01)
+        self.assertEqual([p.content for p in self.posts.values()], [f"🎶 Now playing: **{t}**" for t in "abb"])
+        # The post of an earlier song must not control this one, even now
+        (await self.click(ctx, "music:pause", 1, listener)).edit_message.assert_awaited_once_with(view=None)
+        self.assertTrue(vc.is_playing())
+        await self.click(ctx, "music:pause", 3, listener)
+        self.assertTrue(vc.is_paused())
+        for post in (3, 2):  # answered in the wrong order
+            sent[post].set()
+            await asyncio.sleep(0.01)
+        await asyncio.gather(*waiting)
+        await self.click(ctx, "music:pause", 3, listener)
+        self.assertTrue(vc.is_playing())
+
+    async def test_failed_pick_is_reported(self):
+        cog, ctx, vc, listener = self.clickable()
+        ctx.message.attachments = []
+        with patch.object(cog, "join_voice", side_effect=OSError("down")), patch("sys.stderr"):
+            await self.click(ctx, "music:play", 99, listener, "rebel")
+        self.assertIn("unexpected error", ctx.send.call_args.args[0])
+
+    async def test_commands_are_never_slash_commands(self):
+        self.assertEqual(self.bot.tree.get_commands(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

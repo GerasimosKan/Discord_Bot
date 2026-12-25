@@ -10,6 +10,7 @@ import time
 import unicodedata
 
 import settings
+from controls import Controls, SongMenu
 
 COOKIE_FILE = "./data/cookies.txt"
 
@@ -48,6 +49,10 @@ class Music(commands.Cog):
         self.looping = set()
         self.volumes = settings.load("volumes")
         self.alone_since = {}
+        self.controls = Controls(self)
+        # Clicks on messages from before a restart come here
+        bot.add_view(self.controls)
+        bot.add_view(SongMenu(self, timeout=None))
         self.leave_empty.start()
 
     def cog_unload(self):
@@ -231,6 +236,19 @@ class Music(commands.Cog):
             await ctx.voice_client.move_to(ctx.author.voice.channel)
         return True
 
+    def now_playing(self, guild_id, vc):
+        state = "⏸️ Paused" if vc.is_paused() else "🎶 Now playing"
+        loop = " 🔁" if guild_id in self.looping else ""
+        return f"{state}: **{self.current[guild_id]['title']}**{loop}"
+
+    async def show_current(self, ctx, change=""):
+        """Post the current song with buttons. Only the buttons of its newest post work."""
+        song = self.current.get(ctx.guild.id)
+        if not song:
+            return await ctx.send("⚠️ Nothing is playing.")
+        message = await ctx.send(change + self.now_playing(ctx.guild.id, ctx.voice_client), view=self.controls)
+        song["message"] = message.id
+
     def end_current(self, ctx):
         """End the current song. Call play_next afterwards: after a voice drop discord.py may not."""
         # Forget the song so loop does not bring it back
@@ -285,9 +303,11 @@ class Music(commands.Cog):
                 await ctx.send(f"⚠️ Error playing **{song['title']}**.")
                 print(f"Playback error: {e}")
                 continue
-            self.current[guild_id] = {**song, "started": time.monotonic()}
+            # Not a copy, or show_current could store the id of its post in a forgotten one
+            song["started"] = time.monotonic()
+            self.current[guild_id] = song
             if not repeat:
-                await ctx.send(f"🎶 Now playing: **{song['title']}**")
+                await self.show_current(ctx)
             return
 
     @commands.command(
@@ -305,11 +325,16 @@ class Music(commands.Cog):
         if not attachment and not query:
             lines = [f"{i}. `!play {key}` {name}" for i, (key, name, _) in enumerate(STATIONS, start=1)]
             text = "📻 **Radio**\n" + "\n".join(lines)
+            options = [discord.SelectOption(label=name, value=key, emoji="📻") for key, name, _ in STATIONS]
             if names := [p.stem for p in self.saved_songs(ctx.guild.id)]:
                 shown = names[:15]  # 60 characters each at most, to fit in one message
                 more = f"\n…and {len(names) - 15} more" if len(names) > 15 else ""
                 text += "\n\n💿 **Saved songs**\n" + "\n".join(shown) + more
-            return await ctx.send(text + "\n\n🎵 Attach a sound file to `!play` to play it and save it.")
+                # Discord allows 25 entries of at most 100 characters, all different
+                options += [discord.SelectOption(label=name, emoji="💿") for name in dict.fromkeys(shown)
+                            if len(name) <= 100 and not self.find_station(name)]
+            return await ctx.send(text + "\n\n🎵 Attach a sound file to `!play` to play it and save it.",
+                                  view=SongMenu(self, options))
         request = next(self.requests)
         connecting = ctx.voice_client is None
         if not await self.join_voice(ctx):
@@ -393,18 +418,15 @@ class Music(commands.Cog):
 
     @commands.command(aliases=["np"], help="Show the current song.")
     async def nowplaying(self, ctx):
-        song = self.current.get(ctx.guild.id)
-        if not song or not self.is_active(ctx.voice_client):
+        if not self.is_active(ctx.voice_client):
             return await ctx.send("⚠️ Nothing is playing.")
-        state = "⏸️ Paused" if ctx.voice_client.is_paused() else "🎶 Now playing"
-        loop = " 🔁" if ctx.guild.id in self.looping else ""
-        await ctx.send(f"{state}: **{song['title']}**{loop}")
+        await self.show_current(ctx)
 
     @commands.command(help="Pause the current song.")
     async def pause(self, ctx):
         if ctx.voice_client and ctx.voice_client.is_playing():
             ctx.voice_client.pause()
-            await ctx.send("⏸️ Paused.")
+            await self.show_current(ctx)
         else:
             await ctx.send("⚠️ Nothing is playing.")
 
@@ -412,20 +434,16 @@ class Music(commands.Cog):
     async def resume(self, ctx):
         if ctx.voice_client and ctx.voice_client.is_paused():
             ctx.voice_client.resume()
-            await ctx.send("▶️ Resumed.")
+            await self.show_current(ctx, "▶️ Resumed.\n")
         else:
             await ctx.send("⚠️ Nothing is paused.")
 
     @commands.command(aliases=["repeat"], help="Turn repeating the current song on or off.")
     async def loop(self, ctx):
-        if ctx.guild.id in self.looping:
-            self.looping.discard(ctx.guild.id)
-            await ctx.send("➡️ Loop is off.")
-        elif self.is_active(ctx.voice_client):
-            self.looping.add(ctx.guild.id)
-            await ctx.send("🔁 Loop is on.")
-        else:
-            await ctx.send("⚠️ Nothing is playing.")
+        if not self.is_active(ctx.voice_client):
+            return await ctx.send("⚠️ Nothing is playing.")
+        self.looping ^= {ctx.guild.id}
+        await self.show_current(ctx, "🔁 Loop is on.\n" if ctx.guild.id in self.looping else "➡️ Loop is off.\n")
 
     @commands.command(aliases=["vol"], help="Show or set the volume, from 0 to 100.")
     async def volume(self, ctx, percent: int = None):

@@ -12,6 +12,7 @@ Feel free to do both  :wink::upside_down_face:
 - One `!play` command for radio, saved songs, attached sound files and YouTube
 - Attached sound files, the volume and the AFK timeout are saved in `app/music`; mount a volume at `/app/app/music` to keep them after an update
 - Music controls: queue, pause, loop and volume
+- Buttons under the current song, and a menu of radio stations and saved songs when you type `!play`
 - Leaves the voice channel after 5 minutes without people in it
 - Welcomes new members and gives theme roles
 
