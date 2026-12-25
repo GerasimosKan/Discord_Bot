@@ -19,6 +19,7 @@ from PIL import Image
 
 sys.path.insert(0, ".")
 from cogs.Music import STATIONS
+import settings
 from main import MyBot
 
 
@@ -29,17 +30,21 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = MyBot()
         self.bot.loop = MagicMock()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patcher = patch("settings.FOLDER", folder.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with patch("threading.Thread"):  # no web server during tests
             await self.bot.setup_hook()
         # Only now, because loading the cogs imports Music again
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
         patcher = patch("cogs.Music.MUSIC_DIR", folder.name)
         patcher.start()
         self.addCleanup(patcher.stop)
 
     async def asyncTearDown(self):
         self.bot.get_cog("AutoAFK").afk_check.cancel()
+        self.bot.get_cog("Music").leave_empty.cancel()
 
     async def test_all_cogs_load(self):
         self.assertEqual(len(self.bot.cogs), 8)
@@ -588,6 +593,124 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await cog.set_timeout.callback(cog, ctx, 30)
         await cog.set_timeout.callback(cog, ctx, 10**12)
         self.assertEqual((cog.get_timeout(1), cog.get_timeout(2)), (30, 5))
+
+    async def restart(self):
+        """Load every cog again, as after a restart"""
+        await self.asyncTearDown()
+        self.bot = MyBot()
+        self.bot.loop = MagicMock()
+        with patch("threading.Thread"):
+            await self.bot.setup_hook()
+
+    async def test_settings_survive_a_restart(self):
+        cog, ctx, vc = self.music()
+        await self.run_command(cog, ctx, "volume", 40)
+        await self.run_command(self.bot.get_cog("AutoAFK"), ctx, "set_afk_timeout", 30)
+        await self.restart()
+        self.assertIn("40%", await self.run_command(self.bot.get_cog("Music"), ctx, "volume"))
+        self.assertEqual(self.bot.get_cog("AutoAFK").get_timeout(ctx.guild.id), 30)
+        self.assertEqual(self.bot.get_cog("AutoAFK").get_timeout(ctx.guild.id + 1000), 5)
+
+    async def test_damaged_settings_do_not_stop_the_bot(self):
+        for text in ('{"1": 4', "[]", '{"x": 1}', '{"1": null}', ""):
+            for name in ("volumes", "afk_timeouts"):
+                pathlib.Path(settings.FOLDER, f"{name}.json").write_text(text)
+            await self.restart()
+            self.assertEqual(self.bot.get_cog("Music").volumes, {})
+            self.assertEqual(self.bot.get_cog("AutoAFK").get_timeout(1), 5)
+            # Kept, or the next save would erase every server's setting
+            self.assertEqual(pathlib.Path(settings.FOLDER, "volumes.json.bad").read_text(), text)
+
+    async def test_saving_keeps_the_other_servers(self):
+        cog, ctx, vc = self.music()
+        _, other, _ = self.music()
+        await self.run_command(cog, ctx, "volume", 40)
+        await self.run_command(cog, other, "volume", 50)
+        self.assertEqual(settings.load("volumes"), {ctx.guild.id: 40, other.guild.id: 50})
+
+    async def test_empty_channels_are_checked_every_minute(self):
+        cog = self.bot.get_cog("Music")
+        self.assertTrue(cog.leave_empty.is_running())
+        self.assertEqual(cog.leave_empty.minutes, 1)
+        cog.cog_unload()
+        await asyncio.sleep(0.01)
+        self.assertFalse(cog.leave_empty.is_running())
+
+    async def test_says_when_a_setting_was_not_saved(self):
+        cog, ctx, vc = self.music()
+        with patch("pathlib.Path.write_text", side_effect=OSError("disk")):
+            self.assertIn("until the bot restarts", await self.run_command(cog, ctx, "volume", 40))
+            self.assertIn("until the bot restarts", await self.run_command(
+                self.bot.get_cog("AutoAFK"), ctx, "set_afk_timeout", 30))
+        self.assertNotIn("restarts", await self.run_command(cog, ctx, "volume", 41))
+
+    async def minutes_pass(self, cog, vc, minutes, *others):
+        """Run the check once a minute"""
+        with patch.object(type(self.bot), "voice_clients", [vc, *others]):
+            for _ in range(minutes):
+                self.now += 60
+                with patch("cogs.Music.time.monotonic", return_value=self.now):
+                    await cog.leave_empty.coro(cog)
+
+    async def test_leaves_after_five_minutes_alone(self):
+        cog, ctx, vc = self.music("a", "b")
+        self.now, vc.guild, vc.disconnect = 1000, ctx.guild, AsyncMock()
+        person, bot = NS(bot=False), NS(bot=True)
+        vc.channel = NS(members=[bot, person])
+        await cog.play_next(ctx)
+        await self.minutes_pass(cog, vc, 10)
+        vc.channel.members = [bot, bot]
+        await self.minutes_pass(cog, vc, 4)
+        vc.channel.members = [bot, person]  # coming back starts the count again
+        await self.minutes_pass(cog, vc, 1)
+        vc.channel.members = [bot, bot]
+        await self.minutes_pass(cog, vc, 5)
+        vc.disconnect.assert_not_awaited()
+        await self.minutes_pass(cog, vc, 1)
+        vc.disconnect.assert_awaited_once_with()
+        self.assertFalse(cog.queues.get(ctx.guild.id))
+
+    async def test_a_short_visit_restarts_the_count(self):
+        cog, ctx, vc = self.music()
+        self.now, vc.guild, vc.disconnect, vc.channel = 1000, ctx.guild, AsyncMock(), NS(members=[])
+        ctx.guild.voice_client = vc
+        here, elsewhere, nowhere = NS(channel=vc.channel), NS(channel=NS(members=[1])), NS(channel=None)
+        for bot, before, after, leaves in (
+                (False, nowhere, here, 0), (False, here, nowhere, 0),
+                (True, nowhere, here, 1), (False, elsewhere, elsewhere, 1), (False, nowhere, elsewhere, 1)):
+            cog.alone_since.clear()
+            vc.disconnect.reset_mock()
+            await self.minutes_pass(cog, vc, 5)
+            await cog.on_voice_state_update(NS(bot=bot, guild=ctx.guild), before, after)
+            await self.minutes_pass(cog, vc, 1)
+            self.assertEqual(vc.disconnect.await_count, leaves)
+
+    async def test_servers_are_left_separately(self):
+        cog = self.bot.get_cog("Music")
+        self.now, person = 1000, NS(bot=False)
+        later, first, joined, replaced = clients = [
+            MagicMock(guild=NS(id=next(guild_ids)), channel=NS(members=[]), disconnect=AsyncMock()) for _ in range(4)]
+
+        async def meanwhile():
+            """What happens in other servers while the bot leaves the first one"""
+            joined.channel.members = [person]
+            replaced.is_connected.return_value = False  # someone moved the bot or started it again
+
+        first.disconnect.side_effect = meanwhile
+        later.channel.members = [person]
+        await self.minutes_pass(cog, later, 3, *clients[1:])
+        later.channel.members = []
+        cog.queues[replaced.guild.id] = queue = ["new song"]
+        await self.minutes_pass(cog, later, 3, *clients[1:])
+        self.assertEqual([vc.disconnect.await_count for vc in clients], [0, 1, 0, 0])
+        self.assertIs(cog.queues[replaced.guild.id], queue)
+
+    async def test_failed_leave_does_not_end_the_check(self):
+        cog, ctx, vc = self.music()
+        self.now, vc.guild, vc.channel = 1000, ctx.guild, NS(members=[])
+        vc.disconnect = AsyncMock(side_effect=[OSError("socket"), None])
+        await self.minutes_pass(cog, vc, 12)
+        self.assertEqual(vc.disconnect.await_count, 2)
 
 
 if __name__ == "__main__":

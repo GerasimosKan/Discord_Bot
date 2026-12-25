@@ -10,8 +10,9 @@ Feel free to do both  :wink::upside_down_face:
 - Hand-made memes
 - New Help command
 - One `!play` command for radio, saved songs, attached sound files and YouTube
-- Attached sound files are saved in `app/music`; mount a volume at `/app/app/music` to keep them after an update
+- Attached sound files, the volume and the AFK timeout are saved in `app/music`; mount a volume at `/app/app/music` to keep them after an update
 - Music controls: queue, pause, loop and volume
+- Leaves the voice channel after 5 minutes without people in it
 - Welcomes new members and gives theme roles
 
 ## :bookmark_tabs: Roadmap

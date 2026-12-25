@@ -1,5 +1,5 @@
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 import yt_dlp
 import asyncio
 import itertools
@@ -9,12 +9,17 @@ import re
 import time
 import unicodedata
 
+import settings
+
 COOKIE_FILE = "./data/cookies.txt"
 
 # Mount a volume here, or saved songs are lost on every update
 MUSIC_DIR = "./music"
 MAX_SONG_BYTES = 25 * 1024**2
 MAX_LIBRARY_BYTES = 2 * 1024**3
+
+# Leave a voice channel after this long without people in it
+ALONE_SECONDS = 5 * 60
 
 # What to type after !play, name, stream
 STATIONS = [
@@ -41,7 +46,40 @@ class Music(commands.Cog):
         self.queues = {}
         self.current = {}
         self.looping = set()
-        self.volumes = {}
+        self.volumes = settings.load("volumes")
+        self.alone_since = {}
+        self.leave_empty.start()
+
+    def cog_unload(self):
+        self.leave_empty.cancel()
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member, before, after):
+        # leave_empty looks once a minute, so it can miss a short visit
+        vc = member.guild.voice_client
+        if not member.bot and vc and vc.channel in (before.channel, after.channel):
+            self.alone_since.pop(member.guild.id, None)
+
+    @tasks.loop(minutes=1)
+    async def leave_empty(self):
+        """Leave voice channels that have had no people in them for a while"""
+        now = time.monotonic()
+        alone = {vc.guild.id: vc for vc in self.bot.voice_clients
+                 if vc.is_connected() and all(member.bot for member in vc.channel.members)}
+        self.alone_since = {guild_id: self.alone_since.get(guild_id, now) for guild_id in alone}
+        for guild_id, vc in alone.items():
+            if now - self.alone_since.get(guild_id, now) < ALONE_SECONDS:
+                continue
+            # An uncaught error here would stop the loop for every server
+            try:
+                # While the bot was leaving another server, someone may have joined, moved it or started it again
+                if not vc.is_connected() or not all(member.bot for member in vc.channel.members):
+                    continue
+                self.alone_since.pop(guild_id)
+                self.reset(guild_id)
+                await vc.disconnect()
+            except Exception as e:
+                print(f"Error leaving an empty channel: {e}")
 
     async def cog_check(self, ctx):
         if ctx.guild is None:
@@ -398,7 +436,8 @@ class Music(commands.Cog):
         self.volumes[ctx.guild.id] = percent
         if self.is_active(ctx.voice_client):
             ctx.voice_client.source.volume = percent / 100
-        await ctx.send(f"🔊 Volume set to **{percent}%**.")
+        problem = settings.save("volumes", self.volumes)
+        await ctx.send(f"🔊 Volume set to **{percent}%**.{problem}")
 
     @commands.command(
         aliases=["clear", "end"],

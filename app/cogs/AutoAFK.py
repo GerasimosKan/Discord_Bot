@@ -3,11 +3,12 @@ from discord.ext import commands, tasks
 from datetime import datetime, timedelta
 
 import discord
+import settings
 
 class AutoAFK(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.afk_timeouts: dict[int, int] = {}  # guild id -> minutes
+        self.afk_timeouts: dict[int, int] = settings.load("afk_timeouts")  # guild id -> minutes
         # (guild id, member id) -> when they muted
         self.muted_users: dict[tuple[int, int], datetime] = {}
         self.afk_check.start()
@@ -82,7 +83,8 @@ class AutoAFK(commands.Cog):
         if not 1 <= minutes <= 1440:
             return await ctx.send("Timeout must be between 1 and 1440 minutes.")
         self.afk_timeouts[ctx.guild.id] = minutes
-        await ctx.send(f"AFK timeout set to **{minutes}** minutes for self-muted users, until the bot restarts.")
+        problem = settings.save("afk_timeouts", self.afk_timeouts)
+        await ctx.send(f"AFK timeout set to **{minutes}** minutes for self-muted users.{problem}")
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(AutoAFK(bot))
