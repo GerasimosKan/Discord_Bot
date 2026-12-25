@@ -1,5 +1,6 @@
 """Run from the app folder: python -m unittest discover -s ../tests"""
 import asyncio
+import contextlib
 import itertools
 import pathlib
 import sys
@@ -967,6 +968,45 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(cog, "join_voice", side_effect=OSError("down")), patch("sys.stderr"):
             await self.click(ctx, "music:play", 99, listener, "rebel")
         self.assertIn("unexpected error", ctx.send.call_args.args[0])
+
+    async def poll(self, text):
+        """What !poll sends: (question, answers), or the refusal"""
+        ctx = MagicMock(send=AsyncMock())
+        ctx.guild.get_member = {123456789012345678: NS(display_name="Nikos | Admin")}.get
+        ctx.message.mentions = []
+        await self.bot.get_command("poll").callback(self.bot.get_cog("Commands"), ctx, question=text)
+        ctx.send.assert_awaited_once()
+        if not (poll := ctx.send.call_args.kwargs.get("poll")):
+            return ctx.send.call_args.args[0]
+        self.assertEqual(poll.duration, timedelta(days=1))
+        return poll.question, [answer.text for answer in poll.answers]
+
+    async def test_poll(self):
+        self.assertEqual(await self.poll("Ταινία; | Ναι |Όχι|  | Ίσως "), ("Ταινία;", ["Ναι", "Όχι", "Ίσως"]))
+        self.assertEqual(await self.poll("Pizza tonight?"), ("Pizza tonight?", ["Yes", "No"]))
+        self.assertEqual(await self.poll("q" * 300 + "|" + "|".join(["a" * 55] * 10)), ("q" * 300, ["a" * 55] * 10))
+
+    async def test_poll_shows_names_instead_of_codes(self):
+        """Discord sends mentions and server emoji as codes, and polls show plain text"""
+        self.assertEqual(await self.poll("Who <a:wow:123456789012345678>? | <@123456789012345678> | <:hm:123456789012345678> " + "a" * 40),
+                         ("Who :wow:?", ["@Nikos | Admin", ":hm: " + "a" * 40]))
+
+    async def test_poll_explains_what_does_not_fit(self):
+        for text in ("| a | b", "|", "q" * 301):
+            self.assertIn("question", await self.poll(text))
+        for text in ("q | a", "q | a | " + "b" * 56, "q" + "| a" * 11):
+            self.assertIn("answers", await self.poll(text))
+
+    async def test_poll_follows_the_create_polls_permission(self):
+        none, polls = discord.Permissions.none(), discord.Permissions(send_polls=True)
+        checks = self.bot.get_command("poll").checks
+        for person, bot, guild, error in ((none, polls, 1, commands.MissingPermissions),
+                                          (polls, none, 1, commands.BotMissingPermissions),
+                                          (polls, polls, None, commands.NoPrivateMessage), (polls, polls, 1, None)):
+            ctx = MagicMock(permissions=person, bot_permissions=bot, guild=guild)
+            with self.assertRaises(error) if error else contextlib.nullcontext():
+                for check in checks:
+                    check(ctx)
 
     async def test_commands_are_never_slash_commands(self):
         self.assertEqual(self.bot.tree.get_commands(), [])

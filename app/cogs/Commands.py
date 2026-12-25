@@ -1,5 +1,7 @@
 import asyncio
 import os
+import re
+from datetime import timedelta
 from io import BytesIO
 import discord
 from discord.ext import commands
@@ -65,6 +67,30 @@ class Commands(commands.Cog):
             await ctx.send(f":x: An error occurred: {str(e)}")
         except Exception as e:
             print(f"Error in purge command: {type(e).__name__} - {e}")
+
+    # Poll Command
+    @commands.command(
+        help="Start a poll for one day: `!poll Question | answer | answer`. With only a question, people vote yes or no.",
+        usage="<question> | [answer] | [answer]"
+    )
+    @commands.guild_only()
+    @commands.has_permissions(send_polls=True)
+    @commands.bot_has_permissions(send_polls=True)
+    async def poll(self, ctx, *, question):
+        # Polls show plain text, so turn the codes of mentions and server emoji into names.
+        # Only after splitting, because a name can contain a |
+        names = commands.clean_content(fix_channel_mentions=True)
+        question, *answers = [re.sub(r"<a?(:\w+:)\d+>", r"\1", await names.convert(ctx, part)).strip()
+                              for part in question.split("|")]
+        answers = [answer for answer in answers if answer] or ["Yes", "No"]
+        if not 1 <= len(question) <= 300:
+            return await ctx.send("❌ Start with a question of at most 300 characters: `!poll Question | answer | answer`")
+        if not 2 <= len(answers) <= 10 or max(map(len, answers)) > 55:
+            return await ctx.send("❌ Give 2 to 10 answers of at most 55 characters each, with `|` between them.")
+        poll = discord.Poll(question, timedelta(days=1))
+        for answer in answers:
+            poll.add_answer(text=answer)
+        await ctx.send(poll=poll)
 
     # MyID Command
     @commands.command(aliases=["id", "ID"])
