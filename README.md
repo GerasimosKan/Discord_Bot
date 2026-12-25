@@ -15,6 +15,7 @@ Feel free to do both  :wink::upside_down_face:
 - Music controls: queue, pause, loop and volume
 - Buttons under the current song, and a menu of radio stations and saved songs when you type `!play`
 - Leaves the voice channel after 5 minutes without people in it
+- Moves members who are muted for 3 minutes to the server's AFK channel; `!set_afk_timeout` changes the time
 - Welcomes new members and gives theme roles
 
 ## :bookmark_tabs: Roadmap

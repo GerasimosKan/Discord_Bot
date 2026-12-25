@@ -14,7 +14,7 @@ class AutoAFK(commands.Cog):
         self.afk_check.start()
 
     def get_timeout(self, guild_id: int) -> int:
-        return self.afk_timeouts.get(guild_id, 5)
+        return self.afk_timeouts.get(guild_id, 3)
 
     def cog_unload(self):
         self.afk_check.cancel()
@@ -50,6 +50,10 @@ class AutoAFK(commands.Cog):
 
     @tasks.loop(minutes=1)
     async def afk_check(self):
+        # Finds people missed so far: they muted before there was an AFK channel, or a move failed.
+        # Not during a reconnect, when servers are still empty and every count would be lost.
+        if not any(guild.unavailable for guild in self.bot.guilds):
+            await self.on_ready()
         now = discord.utils.utcnow()
 
         for key, muted_time in list(self.muted_users.items()):
@@ -74,11 +78,11 @@ class AutoAFK(commands.Cog):
                         f"{member.mention} was moved to AFK for being muted over {timeout} minutes."
                     )
             except discord.HTTPException as e:
-                print(f"AFK move failed for {member.display_name}: {e}")
+                print(f"AFK move or its message failed for {member.display_name}: {e}")
 
-    @commands.command(name="set_afk_timeout", help="Set after how many muted minutes a member is moved to AFK.")
-    @commands.guild_only()
+    @commands.command(name="set_afk_timeout", help="Set after how many muted minutes a member is moved to AFK (3 if never set).")
     @commands.has_permissions(administrator=True)
+    @commands.guild_only()
     async def set_timeout(self, ctx: commands.Context, minutes: int):
         if not 1 <= minutes <= 1440:
             return await ctx.send("Timeout must be between 1 and 1440 minutes.")

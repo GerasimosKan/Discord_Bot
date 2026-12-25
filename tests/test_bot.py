@@ -132,6 +132,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_muted_member_is_moved_once(self):
         cog = self.bot.get_cog("AutoAFK")
+        cog.on_ready = AsyncMock()  # this server is not in bot.guilds
         voice, afk = object(), object()
         guild = MagicMock(id=1, afk_channel=afk, system_channel=None)
         member = MagicMock(id=2, bot=False, guild=guild, move_to=AsyncMock())
@@ -140,9 +141,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         # Muting without changing channel must start the timer
         await cog.on_voice_state_update(
             member, NS(channel=voice, self_mute=False), NS(channel=voice, self_mute=True))
+        cog.muted_users[(1, 2)] -= timedelta(minutes=2, seconds=50)
         await cog.afk_check.coro(cog)
         member.move_to.assert_not_awaited()
-        cog.muted_users[(1, 2)] -= timedelta(minutes=6)
+        cog.muted_users[(1, 2)] -= timedelta(seconds=10)
         await cog.afk_check.coro(cog)
         await cog.afk_check.coro(cog)
         member.move_to.assert_awaited_once_with(afk)
@@ -160,8 +162,38 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             await cog.on_ready()
         self.assertEqual(cog.muted_users, {(1, 1): long_ago})
 
+    async def test_muted_member_is_found_later_and_a_failed_move_is_tried_again(self):
+        cog, afk = self.bot.get_cog("AutoAFK"), NS(members=[])
+        refused = discord.HTTPException(MagicMock(status=403), "Missing Permissions")
+        member = MagicMock(id=2, bot=False, voice=NS(self_mute=True), move_to=AsyncMock(side_effect=[refused, None]))
+        guild = MagicMock(id=1, afk_channel=None, unavailable=False, system_channel=None,
+                          voice_channels=[NS(members=[member])], stage_channels=[])
+        guild.get_member.return_value = member
+        self.bot.get_guild = lambda _: guild
+        now = discord.utils.utcnow()
+
+        async def minutes_pass(minutes):
+            nonlocal now
+            for _ in range(minutes):
+                now += timedelta(minutes=1)
+                with patch("cogs.AutoAFK.discord.utils.utcnow", return_value=now):
+                    await cog.afk_check.coro(cog)
+
+        with patch.object(type(self.bot), "guilds", [guild]):
+            await minutes_pass(5)
+            guild.afk_channel = afk  # set while the member is already muted
+            await minutes_pass(3)
+            guild.unavailable, guild.voice_channels = True, []  # reconnecting must not restart the count
+            await minutes_pass(1)
+            guild.unavailable, guild.voice_channels = False, [NS(members=[member])]
+            self.assertEqual(member.move_to.await_count, 1)
+            await minutes_pass(4)
+        self.assertEqual(member.move_to.await_count, 2)
+        member.move_to.assert_awaited_with(afk)
+
     async def test_unmuted_member_is_never_moved(self):
         cog = self.bot.get_cog("AutoAFK")
+        cog.on_ready = AsyncMock()  # this server is not in bot.guilds
         member = MagicMock(voice=NS(self_mute=False), move_to=AsyncMock())
         self.bot.get_guild = lambda _: MagicMock(get_member=lambda _: member)
         cog.muted_users = {(1, 2): discord.utils.utcnow() - timedelta(hours=1)}
@@ -588,12 +620,18 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(song)
         self.assertEqual(hits, [])
 
+    async def test_afk_timeout_in_a_private_chat(self):
+        ctx = MagicMock(guild=None, permissions=discord.Permissions.none())
+        with self.assertRaises(commands.NoPrivateMessage):
+            for check in self.bot.get_command("set_afk_timeout").checks:
+                check(ctx)
+
     async def test_afk_timeout_is_per_server(self):
         cog = self.bot.get_cog("AutoAFK")
         ctx = MagicMock(send=AsyncMock(), guild=NS(id=1))
         await cog.set_timeout.callback(cog, ctx, 30)
         await cog.set_timeout.callback(cog, ctx, 10**12)
-        self.assertEqual((cog.get_timeout(1), cog.get_timeout(2)), (30, 5))
+        self.assertEqual((cog.get_timeout(1), cog.get_timeout(2)), (30, 3))
 
     async def restart(self):
         """Load every cog again, as after a restart"""
@@ -610,7 +648,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         self.assertIn("40%", await self.run_command(self.bot.get_cog("Music"), ctx, "volume"))
         self.assertEqual(self.bot.get_cog("AutoAFK").get_timeout(ctx.guild.id), 30)
-        self.assertEqual(self.bot.get_cog("AutoAFK").get_timeout(ctx.guild.id + 1000), 5)
+        self.assertEqual(self.bot.get_cog("AutoAFK").get_timeout(ctx.guild.id + 1000), 3)
 
     async def test_damaged_settings_do_not_stop_the_bot(self):
         for text in ('{"1": 4', "[]", '{"x": 1}', '{"1": null}', ""):
@@ -618,7 +656,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 pathlib.Path(settings.FOLDER, f"{name}.json").write_text(text)
             await self.restart()
             self.assertEqual(self.bot.get_cog("Music").volumes, {})
-            self.assertEqual(self.bot.get_cog("AutoAFK").get_timeout(1), 5)
+            self.assertEqual(self.bot.get_cog("AutoAFK").get_timeout(1), 3)
             # Kept, or the next save would erase every server's setting
             self.assertEqual(pathlib.Path(settings.FOLDER, "volumes.json.bad").read_text(), text)
 
