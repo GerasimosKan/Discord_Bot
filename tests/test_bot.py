@@ -46,10 +46,11 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.bot.get_cog("AutoAFK").afk_check.cancel()
         self.bot.get_cog("Music").leave_empty.cancel()
+        self.bot.get_cog("Awards").every_minute.cancel()
         self.bot.get_cog("OnThisDay").daily.cancel()
 
     async def test_all_cogs_load(self):
-        self.assertEqual(len(self.bot.cogs), 10)
+        self.assertEqual(len(self.bot.cogs), 11)
 
     async def test_revoke_needs_manage_messages(self):
         ctx = MagicMock(permissions=discord.Permissions.none())
@@ -1429,6 +1430,203 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(commands.NoPrivateMessage):
                 for check in self.bot.get_command(name).checks:
                     check(MagicMock(guild=None))
+
+    @staticmethod
+    def person(number, bot=False, avatar=(255, 0, 0, 255)):
+        picture = BytesIO()
+        Image.new("RGBA", (64, 64), avatar).save(picture, "PNG")
+        member = MagicMock(id=number, bot=bot, mention=f"<@{number}>")
+        member.display_avatar.replace.return_value.read = AsyncMock(return_value=picture.getvalue())
+        return member
+
+    def server(self, *people):
+        """A server with these people in its voice channel"""
+        members = {person.id: person for person in people}
+        afk = MagicMock(members=[])
+        return MagicMock(
+            id=next(guild_ids), unavailable=False, voice_client=None, get_member=members.get, afk_channel=afk,
+            voice_channels=[MagicMock(members=list(people)), afk], stage_channels=[MagicMock(members=[])],
+            system_channel=MagicMock(send=AsyncMock()))
+
+    async def awards_minute(self, day, *guilds, minutes=1):
+        """Run the check of the awards, by default once. 2026-12-27 is a Sunday."""
+        cog = self.bot.get_cog("Awards")
+        cog.every_minute.cancel()
+        with patch.object(type(self.bot), "guilds", guilds), \
+                patch("cogs.Awards.time.time", return_value=datetime.fromisoformat(f"{day}Z").timestamp()):
+            for _ in range(minutes):
+                await cog.every_minute.coro(cog)
+
+    @staticmethod
+    def counted(guild):
+        return [settings.load(f"{name}_{guild.id}", key) for name, key in (("voice", int), ("afk", int), ("songs", str))]
+
+    async def test_settings_can_have_text_keys(self):
+        settings.save("songs_1", {"Μπαλάντα": 2})
+        self.assertEqual(settings.load("songs_1", str), {"Μπαλάντα": 2})
+
+    async def test_awards_check_runs_every_minute(self):
+        loop = self.bot.get_cog("Awards").every_minute
+        self.assertTrue(loop.is_running())
+        self.assertEqual(loop.minutes, 1)
+        self.bot.get_cog("Awards").cog_unload()
+        await asyncio.sleep(0.01)
+        self.assertFalse(loop.is_running())
+
+    async def test_awards_count_the_minutes_of_people(self):
+        guild, other = self.server(self.person(1), self.person(2, bot=True)), self.server(self.person(1))
+        guild.stage_channels[0].members, guild.afk_channel.members = [self.person(3)], [self.person(4)]
+        other.afk_channel = None
+        await self.awards_minute("2026-12-21 12:00", guild, other, minutes=2)
+        guild.voice_channels[0].members = []
+        await self.awards_minute("2026-12-21 12:02", guild, other)
+        self.assertEqual(self.counted(guild), [{1: 2, 3: 3}, {4: 3}, {}])
+        self.assertEqual(self.counted(other), [{1: 3}, {}, {}])
+
+    async def test_awards_count_the_song_that_people_hear(self):
+        cog, ctx, vc = self.music("Μπαλάντα")
+        guild, people, bots = self.server(), [NS(bot=True), NS(bot=False)], [NS(bot=True)]
+        guild.id, guild.voice_client, vc.channel = ctx.guild.id, vc, NS(members=people)
+        await cog.play_next(ctx)
+        song = cog.current[guild.id]
+        await self.awards_minute("2026-12-21 12:00", guild, minutes=2)
+        for members, current in ((bots, song), (people, {**song, "live": True}), (people, {**song, "clip": 15}),
+                                 (people, None)):
+            vc.channel.members, cog.current[guild.id] = members, current
+            await self.awards_minute("2026-12-21 12:02", guild)
+        vc.channel.members, cog.current[guild.id] = people, song
+        vc.pause()
+        await self.awards_minute("2026-12-21 12:06", guild)
+        guild.voice_client = None
+        await self.awards_minute("2026-12-21 12:07", guild)
+        self.assertEqual(self.counted(guild), [{}, {}, {"Μπαλάντα": 2}])
+
+    async def test_awards_are_posted_every_sunday_evening(self):
+        guild = self.server(self.person(1), self.person(2))
+        send = guild.system_channel.send
+        await self.awards_minute("2026-12-21 12:00", guild)
+        settings.save(f"voice_{guild.id}", {1: 724, 2: 724})
+        guild.voice_channels[0].members.pop()
+        guild.afk_channel.members = [self.person(2)]
+        await self.awards_minute("2026-12-27 17:59", guild)
+        send.assert_not_awaited()
+        settings.save(f"songs_{guild.id}", {"Μπαλάντα": 60, "b": 59})
+        guild.voice_channels[0].members, guild.afk_channel.members = [], []
+        await self.awards_minute("2026-12-27 18:00", guild, minutes=2)
+        send.assert_awaited_once()
+        for line in ("voice: <@1>, 12 h 5 min", "king: <@2>, 1 min", "song: **Μπαλάντα**, 1 h 0 min"):
+            self.assertIn(line, send.call_args.args[0])
+        self.assertEqual(self.counted(guild), [{}, {}, {}])
+        guild.voice_channels[0].members = [self.person(2)]
+        await self.awards_minute("2027-01-03 17:59", guild)
+        send.assert_awaited_once()
+        await self.awards_minute("2027-01-03 18:00", guild)
+        self.assertIn("voice: <@2>, 2 min", send.call_args.args[0])
+        self.assertEqual(send.await_count, 2)
+
+    async def test_awards_missed_while_the_bot_was_off_are_posted_later(self):
+        guild = self.server(self.person(1))
+        await self.awards_minute("2026-12-21 12:00", guild)
+        for _ in range(2):
+            await self.restart()
+            await self.awards_minute("2026-12-29 09:00", guild)
+            guild.system_channel.send.assert_awaited_once()
+
+    async def test_new_server_gets_no_awards_before_its_first_sunday(self):
+        guild = self.server(self.person(1))
+        await self.awards_minute("2026-12-27 18:30", guild, minutes=2)
+        guild.system_channel.send.assert_not_awaited()
+        self.assertEqual(self.counted(guild)[0], {1: 2})
+        await self.awards_minute("2027-01-03 18:00", guild)
+        guild.system_channel.send.assert_awaited_once()
+
+    async def test_refused_awards_are_not_tried_every_minute(self):
+        guild, other = self.server(self.person(1)), self.server(self.person(1))
+        await self.awards_minute("2026-12-21 12:00", guild, other)
+        send = guild.system_channel.send
+        send.side_effect = discord.HTTPException(MagicMock(status=403), "Missing Permissions")
+        await self.awards_minute("2026-12-27 18:00", guild, other)
+        other.system_channel.send.assert_awaited_once()
+        self.assertTrue(send.await_count)
+        send.reset_mock()
+        await self.awards_minute("2026-12-27 18:01", guild, other)
+        send.assert_not_awaited()
+
+    async def test_awards_without_a_channel_or_a_winner(self):
+        silent, gone, empty = self.server(self.person(1)), self.server(self.person(1)), self.server()
+        await self.awards_minute("2026-12-21 12:00", silent, gone, empty)
+        for guild in (silent, gone):
+            guild.voice_channels[0].members = []
+        silent.system_channel, gone.get_member = None, lambda _: None
+        await self.awards_minute("2026-12-27 18:00", silent, gone, empty)
+        for guild in (gone, empty):
+            guild.system_channel.send.assert_not_awaited()
+        self.assertEqual([self.counted(guild)[0] for guild in (silent, gone)], [{}, {}])
+
+    async def test_awards_wait_for_an_unavailable_server(self):
+        """During a reconnect a server has no members, so everybody would lose their award"""
+        guild = self.server(self.person(1))
+        await self.awards_minute("2026-12-21 12:00", guild)
+        guild.unavailable = True
+        await self.awards_minute("2026-12-27 18:00", guild)
+        guild.system_channel.send.assert_not_awaited()
+        guild.unavailable = False
+        await self.awards_minute("2026-12-27 18:01", guild)
+        guild.system_channel.send.assert_awaited_once()
+
+    async def test_awards_picture(self):
+        guild = self.server(self.person(1), self.person(2, avatar=(0, 0, 0, 0)))
+        await self.awards_minute("2026-12-21 12:00", guild)
+        guild.voice_channels[0].members, guild.afk_channel.members = [self.person(1)], [self.person(2)]
+        await self.awards_minute("2026-12-21 12:01", guild)
+        settings.save(f"songs_{guild.id}", {"Μπαλάντα": 60})
+        await self.awards_minute("2026-12-27 18:00", guild)
+        picture = Image.open(guild.system_channel.send.call_args.kwargs["file"].fp).convert("RGB")
+        self.assertEqual(picture.width, 3 * 300)
+        self.assertEqual(picture.getpixel((150, 130)), (255, 0, 0))
+        self.assertNotEqual(picture.getpixel((55, 35)), (255, 0, 0))  # round
+        self.assertGreater(max(picture.getpixel((450, 130))), 100)  # not black behind a transparent picture
+
+    async def test_awards_are_posted_without_a_failed_picture(self):
+        refused = discord.HTTPException(MagicMock(status=403), "Missing Permissions")
+        threads = []
+
+        def broken(panels):
+            threads.append(threading.current_thread())
+            raise OSError("font")
+
+        async def no_files(text, file=None):
+            if file:
+                raise refused
+
+        for problem in ("profile picture", "drawing", "attaching"):
+            guild = self.server(self.person(1))
+            await self.awards_minute("2026-12-21 12:00", guild)
+            if problem == "profile picture":
+                guild.get_member(1).display_avatar.replace.return_value.read.side_effect = refused
+            if problem == "attaching":
+                guild.system_channel.send.side_effect = no_files
+            with patch("cogs.Awards.draw", broken) if problem == "drawing" else contextlib.nullcontext():
+                await self.awards_minute("2026-12-27 18:00", guild)
+            self.assertIn("<@1>", guild.system_channel.send.call_args.args[0])
+            self.assertIsNone(guild.system_channel.send.call_args.kwargs.get("file"))
+        self.assertEqual(len(threads), 1)
+        self.assertIsNot(threads[0], threading.main_thread())
+
+    async def test_awards_command_shows_this_week_so_far(self):
+        guild = self.server(self.person(1), self.person(2))
+        cog, ctx = self.bot.get_cog("Awards"), MagicMock(send=AsyncMock(), guild=guild)
+        self.assertIn("Nothing", await self.run_command(cog, ctx, "awards"))
+        settings.save(f"voice_{guild.id}", {1: 59, 2: 5, 3: 99})  # 3 has left the server
+        text = await self.run_command(cog, ctx, "awards")
+        self.assertIn("voice: <@1>, 59 min", text)
+        self.assertNotIn("song", text)
+        self.assertNotIn("king", text)
+        self.assertIs(ctx.send.call_args.kwargs["allowed_mentions"].users, False)
+        self.assertEqual(self.counted(guild)[0], {1: 59, 2: 5, 3: 99})
+        with self.assertRaises(commands.NoPrivateMessage):
+            for check in self.bot.get_command("awards").checks:
+                check(MagicMock(guild=None))
 
     async def test_commands_are_never_slash_commands(self):
         self.assertEqual(self.bot.tree.get_commands(), [])

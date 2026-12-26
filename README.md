@@ -18,6 +18,7 @@ Feel free to do both  :wink::upside_down_face:
 - `!guess` plays the first 15 seconds of a saved song, and the first to type its name gets a point; `!top` shows the points
 - Leaves the voice channel after 5 minutes without people in it
 - Moves members who are muted for 3 minutes to the server's AFK channel; `!set_afk_timeout` changes the time
+- Weekly awards every Sunday evening: most time in voice, AFK king and top song; `!awards` shows who leads so far
 - Welcomes new members and gives theme roles
 - `!onthisday` shows something posted in the channel on this date in an earlier year; `!onthisday on` does it every day
 

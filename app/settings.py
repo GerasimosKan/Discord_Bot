@@ -6,12 +6,12 @@ import pathlib
 FOLDER = "./music"
 
 
-def load(name):
-    """Return {guild id: number}, or nothing if it was never saved or is damaged"""
+def load(name, key=int):
+    """Return {key: number}, or nothing if it was never saved or is damaged"""
     path = pathlib.Path(FOLDER, f"{name}.json")
     try:
         saved = json.loads(path.read_text())
-        return {int(guild_id): int(value) for guild_id, value in saved.items()}
+        return {key(k): int(value) for k, value in saved.items()}
     except FileNotFoundError:
         return {}
     except Exception as e:
