@@ -45,16 +45,16 @@ class CustomHelp(commands.Cog):
                         inline=False,
                     )
 
-        elif len(args) == 1:
-            command = self.bot.get_command(args[0])
+        else:
+            command = self.bot.get_command(" ".join(args))
             if command:
                 emb = discord.Embed(
-                    title=f"Help for {command.name}",
+                    title=f"Help for {command.qualified_name}",
                     description=command.help,
                     color=discord.Color.green(),
                 )
                 emb.add_field(
-                    name="Usage", value=f"`{prefix}{command.name} {command.signature}`"
+                    name="Usage", value=f"`{prefix}{command.qualified_name} {command.signature}`"
                 )
                 if command.aliases:
                     emb.add_field(
@@ -64,15 +64,9 @@ class CustomHelp(commands.Cog):
             else:
                 emb = discord.Embed(
                     title="Command Not Found",
-                    description=f"No command named `{args[0]}` found.",
+                    description=f"No command named `{' '.join(args)}` found.",
                     color=discord.Color.red(),
                 )
-        else:
-            emb = discord.Embed(
-                title="Invalid Command",
-                description="Please provide a valid command for help.",
-                color=discord.Color.orange(),
-            )
 
         await self.send_embed(ctx, emb)
 

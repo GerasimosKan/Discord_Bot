@@ -8,7 +8,7 @@ import tempfile
 import threading
 import unicodedata
 import unittest
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 from io import BytesIO
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace as NS
@@ -46,9 +46,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.bot.get_cog("AutoAFK").afk_check.cancel()
         self.bot.get_cog("Music").leave_empty.cancel()
+        self.bot.get_cog("OnThisDay").daily.cancel()
 
     async def test_all_cogs_load(self):
-        self.assertEqual(len(self.bot.cogs), 8)
+        self.assertEqual(len(self.bot.cogs), 9)
 
     async def test_revoke_needs_manage_messages(self):
         ctx = MagicMock(permissions=discord.Permissions.none())
@@ -129,6 +130,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         embed = ctx.send.call_args.kwargs["embed"]
         self.assertTrue(embed.fields)
         self.assertTrue(all(len(f.value) <= 1024 for f in embed.fields))
+        await cog.custom_help.callback(cog, ctx, "onthisday", "on")
+        self.assertEqual(ctx.send.call_args.kwargs["embed"].title, "Help for onthisday on")
 
     async def test_muted_member_is_moved_once(self):
         cog = self.bot.get_cog("AutoAFK")
@@ -681,6 +684,9 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("until the bot restarts", await self.run_command(cog, ctx, "volume", 40))
             self.assertIn("until the bot restarts", await self.run_command(
                 self.bot.get_cog("AutoAFK"), ctx, "set_afk_timeout", 30))
+            ctx.channel.id = 5
+            for name in ("onthisday on", "onthisday off"):
+                self.assertIn("until the bot restarts", await self.run_command(self.bot.get_cog("OnThisDay"), ctx, name))
         self.assertNotIn("restarts", await self.run_command(cog, ctx, "volume", 41))
 
     async def minutes_pass(self, cog, vc, minutes, *others):
@@ -1085,6 +1091,133 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(error) if error else contextlib.nullcontext():
                 for check in checks:
                     check(ctx)
+
+    def old_message(self, when, content="Remember this lovely evening?", picture=False, **more):
+        attachments = [NS(height=600 if picture else None)]
+        return MagicMock(**{"created_at": when, "content": content, "attachments": attachments,
+                            "type": discord.MessageType.default, "author.bot": False, "author.mention": "<@7>",
+                            "forward": AsyncMock(), **more})
+
+    def old_channel(self, *messages, made=2021, guild_id=10):
+        channel = MagicMock(send=AsyncMock(), searched=[])
+        channel.id = discord.utils.time_snowflake(discord.utils.utcnow().replace(year=made, month=1, day=1))
+        channel.guild.id = guild_id
+
+        async def history(*, limit, after, before):
+            channel.searched.append((limit, after, before))
+            for message in messages:
+                if after <= message.created_at < before:
+                    yield message
+
+        channel.history = history
+        return channel
+
+    async def on_this_day(self, channel, name="onthisday", today=None):
+        cog = self.bot.get_cog("OnThisDay")
+        ctx = MagicMock(channel=channel, guild=channel.guild, send=channel.send)
+        with patch("cogs.OnThisDay.discord.utils.utcnow", return_value=today or self.today):
+            await self.bot.get_command(name).callback(cog, ctx)
+
+    async def run_daily(self):
+        with patch("cogs.OnThisDay.discord.utils.utcnow", return_value=self.today):
+            await self.bot.get_cog("OnThisDay").daily.coro(self.bot.get_cog("OnThisDay"))
+
+    today = datetime(2026, 3, 15, 10, tzinfo=timezone.utc)
+
+    async def test_on_this_day_searches_this_date_of_earlier_years_in_the_same_channel(self):
+        old = self.old_message(datetime(2023, 3, 15, 23, 59, tzinfo=timezone.utc))
+        others = [self.old_message(datetime(*date, tzinfo=timezone.utc))
+                  for date in ((2023, 3, 16), (2024, 3, 14, 23, 59), (2026, 3, 15, 1))]
+        channel = self.old_channel(old, *others)
+        await self.on_this_day(channel)
+        self.assertEqual(channel.searched, [
+            (100, datetime(year, 3, 15, tzinfo=timezone.utc), datetime(year, 3, 16, tzinfo=timezone.utc))
+            for year in range(2021, 2026)])
+        old.forward.assert_awaited_once_with(channel)
+        self.assertEqual(channel.send.call_args.args[0], "📅 **On this day in 2023**, <@7> posted this:")
+        self.assertFalse(channel.send.call_args.kwargs["allowed_mentions"].users)
+
+    async def test_on_this_day_skips_years_without_29_february(self):
+        channel = self.old_channel(made=2019)
+        await self.on_this_day(channel, today=datetime(2028, 2, 29, 10, tzinfo=timezone.utc))
+        self.assertEqual([after.year for _, after, _ in channel.searched], [2020, 2024])
+        self.assertIn("Nothing", channel.send.call_args.args[0])
+
+    async def test_on_this_day_picks_only_what_is_worth_showing(self):
+        when = datetime(2024, 3, 15, 12, tzinfo=timezone.utc)
+        boring = [self.old_message(when, **{"author.bot": True}), self.old_message(when, "!play something long"),
+                  self.old_message(when, "x" * 14), self.old_message(when, type=discord.MessageType.new_member),
+                  self.old_message(when, "<:kappa:123456789012345678> <@123456789012345678> <#123456789012345678>")]
+        channel = self.old_channel(*boring)
+        await self.on_this_day(channel)
+        self.assertIn("Nothing", channel.send.call_args.args[0])
+        reply = self.old_message(when, "x" * 15, type=discord.MessageType.reply)
+        await self.on_this_day(self.old_channel(*boring, reply))
+        reply.forward.assert_awaited_once()
+        picture = self.old_message(when.replace(year=2022), "", picture=True)
+        texts = [self.old_message(when) for _ in range(20)]
+        await self.on_this_day(self.old_channel(*texts, picture))
+        picture.forward.assert_awaited_once()
+        for message in (*boring, *texts):
+            message.forward.assert_not_awaited()
+
+    async def test_on_this_day_links_a_message_that_cannot_be_forwarded(self):
+        refused = discord.HTTPException(MagicMock(status=403), "no")
+        old = self.old_message(datetime(2024, 3, 15, tzinfo=timezone.utc), jump_url="https://discord.com/x",
+                               forward=AsyncMock(side_effect=refused))
+        channel = self.old_channel(old)
+        await self.on_this_day(channel)
+        self.assertEqual(channel.send.call_args.args[0], "https://discord.com/x")
+
+    async def test_on_this_day_remembers_the_daily_channel(self):
+        first, second, other, left = (self.old_channel(made=year, guild_id=guild)
+                                      for year, guild in ((2021, 1), (2022, 2), (2023, 2), (2024, 3)))
+        for channel in (first, second, other, left):
+            await self.on_this_day(channel, "onthisday on")  # one channel per server: the last one wins
+        await self.on_this_day(left, "onthisday off")
+        self.assertEqual(self.bot.get_cog("OnThisDay").channels, {1: first.id, 2: other.id})
+        await self.restart()
+        self.assertEqual(settings.load("onthisday"), {1: first.id, 2: other.id})
+
+    async def test_on_this_day_loop_goes_on_after_a_failure_and_is_silent_without_memories(self):
+        old = self.old_message(datetime(2024, 3, 15, tzinfo=timezone.utc))
+        broken, quiet, full = self.old_channel(made=2021), self.old_channel(made=2022), self.old_channel(old, made=2023)
+        broken.history = MagicMock(side_effect=RuntimeError("broken"))
+        channels = {channel.id: channel for channel in (broken, quiet, full)}
+        cog = self.bot.get_cog("OnThisDay")
+        self.assertTrue(cog.daily.is_running())
+        cog.channels = {1: broken.id, 2: quiet.id, 3: 999, 4: full.id}
+        # discord.py forgets a thread that was archived, but Discord still has it
+        self.bot.get_channel = {channel.id: channel for channel in (broken, quiet)}.get
+        self.bot.fetch_channel = AsyncMock(side_effect=lambda channel_id: channels[channel_id])
+        await self.run_daily()
+        quiet.send.assert_not_awaited()
+        old.forward.assert_awaited_once_with(full)
+        self.assertEqual(self.bot.get_cog("OnThisDay").daily.time, [time(10, tzinfo=timezone.utc)])
+
+    async def test_on_this_day_checks(self):
+        nothing = discord.Permissions.none()
+        history, manage = discord.Permissions(read_message_history=True), discord.Permissions(manage_messages=True)
+        for name, person, bot, guild, error in (
+                ("onthisday", nothing, history, 1, None),
+                ("onthisday", nothing, nothing, 1, commands.BotMissingPermissions),
+                ("onthisday", nothing, history, None, commands.NoPrivateMessage),
+                ("onthisday on", nothing, history, 1, commands.MissingPermissions),
+                ("onthisday on", manage, nothing, 1, commands.BotMissingPermissions),
+                ("onthisday on", nothing, nothing, None, commands.NoPrivateMessage),
+                ("onthisday on", manage, history, 1, None),
+                ("onthisday off", nothing, history, 1, commands.MissingPermissions),
+                ("onthisday off", nothing, nothing, None, commands.NoPrivateMessage),
+                ("onthisday off", manage, nothing, 1, None)):
+            ctx = MagicMock(permissions=person, bot_permissions=bot, guild=guild)
+            with self.assertRaises(error) if error else contextlib.nullcontext():
+                for check in self.bot.get_command(name).checks:
+                    check(ctx)
+        self.assertTrue(self.bot.get_command("onthisday").invoke_without_command)
+        self.assertIs(self.bot.get_command("onthisday OFF"), self.bot.get_command("onthisday off"))
+        cooldown = self.bot.get_command("onthisday")._buckets
+        self.assertEqual((cooldown._cooldown.rate, cooldown._cooldown.per, cooldown._type),
+                         (1, 30, commands.BucketType.channel))
 
     async def test_commands_are_never_slash_commands(self):
         self.assertEqual(self.bot.tree.get_commands(), [])

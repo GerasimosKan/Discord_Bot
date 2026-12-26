@@ -18,6 +18,7 @@ Feel free to do both  :wink::upside_down_face:
 - Leaves the voice channel after 5 minutes without people in it
 - Moves members who are muted for 3 minutes to the server's AFK channel; `!set_afk_timeout` changes the time
 - Welcomes new members and gives theme roles
+- `!onthisday` shows something posted in the channel on this date in an earlier year; `!onthisday on` does it every day
 
 ## :bookmark_tabs: Roadmap
 - Play music from spotify
