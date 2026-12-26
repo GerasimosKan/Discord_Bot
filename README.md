@@ -7,6 +7,7 @@ Feel free to do both  :wink::upside_down_face:
 - Docker
 - Clear chat
 - Polls: `!poll Question | answer | answer`
+- `!who` asks "Who is most likely to ...?" as a poll, with up to 5 random people as answers
 - Custom Status
 - Hand-made memes
 - New Help command

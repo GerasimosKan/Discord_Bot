@@ -1046,6 +1046,46 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 for check in checks:
                     check(ctx)
 
+    async def who(self, names, bots=(), hidden=()):
+        """What !who sends to a channel with these members"""
+        members = [MagicMock(display_name=name, bot=name in bots) for name in (*names, *bots, *hidden)]
+        ctx = MagicMock(send=AsyncMock())
+        ctx.guild.members = members
+        ctx.channel.permissions_for = lambda member: discord.Permissions(read_messages=member.display_name not in hidden)
+        await self.bot.get_command("who").callback(self.bot.get_cog("Commands"), ctx)
+        return ctx.send.call_args
+
+    async def test_who_asks_about_five_readers_who_are_not_bots(self):
+        names = [f"Νίκος {i}" for i in range(8)]
+        poll = (await self.who(names, bots=["Robot"], hidden=["Outsider"])).kwargs["poll"]
+        answers = [answer.text for answer in poll.answers]
+        self.assertEqual((len(answers), len(set(answers))), (5, 5))
+        self.assertLessEqual(set(answers), set(names))
+        self.assertEqual(poll.duration, timedelta(days=1))
+        questions = sys.modules["cogs.Commands"].WHO_QUESTIONS
+        self.assertIn(poll.question, questions)
+        self.assertTrue(len(set(questions)) == len(questions) >= 30)
+        for question in questions:
+            self.assertRegex(question, r"^Who is most likely to .{1,270}\?$")
+        poll = (await self.who(["a", "b"])).kwargs["poll"]
+        self.assertEqual(sorted(answer.text for answer in poll.answers), ["a", "b"])
+
+    async def test_who_needs_two_people(self):
+        call = await self.who(["alone"], bots=["Robot"], hidden=["Outsider"])
+        self.assertNotIn("poll", call.kwargs)
+        self.assertIn("at least 2", call.args[0])
+
+    async def test_who_needs_the_same_permissions_as_poll(self):
+        none, polls = discord.Permissions.none(), discord.Permissions(send_polls=True)
+        checks = self.bot.get_command("who").checks
+        for person, bot, guild, error in ((none, polls, 1, commands.MissingPermissions),
+                                          (polls, none, 1, commands.BotMissingPermissions),
+                                          (none, none, None, commands.NoPrivateMessage), (polls, polls, 1, None)):
+            ctx = MagicMock(permissions=person, bot_permissions=bot, guild=guild)
+            with self.assertRaises(error) if error else contextlib.nullcontext():
+                for check in checks:
+                    check(ctx)
+
     async def test_commands_are_never_slash_commands(self):
         self.assertEqual(self.bot.tree.get_commands(), [])
 

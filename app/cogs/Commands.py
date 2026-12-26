@@ -1,5 +1,6 @@
 import asyncio
 import os
+import random
 import re
 from datetime import timedelta
 from io import BytesIO
@@ -7,6 +8,40 @@ import discord
 from discord.ext import commands
 from PIL import Image
 import aiohttp
+
+
+WHO_QUESTIONS = [f"Who is most likely to {deed}?" for deed in (
+    "become famous",
+    "survive a zombie apocalypse",
+    "win a game show",
+    "adopt every stray cat in the neighbourhood",
+    "laugh at their own joke before finishing it",
+    "talk to a dog as if it were an old friend",
+    "live on a small island and love it",
+    "plan a surprise party",
+    "know the lyrics to every song",
+    "cook a feast for the whole server",
+    "move to a cabin in the mountains",
+    "travel around the world with just a backpack",
+    "write a best-selling book",
+    "be picked first for a quiz team",
+    "befriend a stranger on the bus",
+    "invent something we all end up using",
+    "give the best advice",
+    "star in their own cooking show",
+    "find a shortcut that takes twice as long",
+    "keep a plant alive for twenty years",
+    "cheer everyone up on a bad day",
+    "start a dance in the middle of a party",
+    "be the first one on Mars",
+    "remember everyone's birthday",
+    "build the best sandcastle",
+    "name their car",
+    "take a hundred photos of one sunset",
+    "beat everyone at a board game",
+    "open a little café by the sea",
+    "tell the best story around a campfire",
+)]
 
 
 class Commands(commands.Cog):
@@ -90,6 +125,22 @@ class Commands(commands.Cog):
         poll = discord.Poll(question, timedelta(days=1))
         for answer in answers:
             poll.add_answer(text=answer)
+        await ctx.send(poll=poll)
+
+    # Who Command
+    @commands.command(help="Ask who is most likely to do something, as a poll with up to 5 random people as answers.")
+    @commands.has_permissions(send_polls=True)
+    @commands.bot_has_permissions(send_polls=True)
+    @commands.guild_only()
+    async def who(self, ctx):
+        # permissions_for also works in threads
+        people = [member for member in ctx.guild.members
+                  if not member.bot and ctx.channel.permissions_for(member).read_messages]
+        if len(people) < 2:
+            return await ctx.send("❌ I need at least 2 people who can read this channel.")
+        poll = discord.Poll(random.choice(WHO_QUESTIONS), timedelta(days=1))
+        for member in random.sample(people, min(5, len(people))):
+            poll.add_answer(text=member.display_name)
         await ctx.send(poll=poll)
 
     # MyID Command
