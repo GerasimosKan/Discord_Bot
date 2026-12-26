@@ -50,7 +50,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.bot.get_cog("OnThisDay").daily.cancel()
 
     async def test_all_cogs_load(self):
-        self.assertEqual(len(self.bot.cogs), 11)
+        self.assertEqual(len(self.bot.cogs), 12)
 
     async def test_revoke_needs_manage_messages(self):
         ctx = MagicMock(permissions=discord.Permissions.none())
@@ -938,6 +938,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def test_commands_while_the_bot_is_leaving(self):
         cog, ctx, vc = self.music("a")
         await cog.play_next(ctx)
+        vc.pause()
         cog.reset(ctx.guild.id)  # !leave does this first; the sound stops a moment later
         for name in ("pause", "resume", "nowplaying"):
             self.assertIn("Nothing is playing", await self.run_command(cog, ctx, name))
@@ -1627,6 +1628,185 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(commands.NoPrivateMessage):
             for check in self.bot.get_command("awards").checks:
                 check(MagicMock(guild=None))
+
+    async def upload_intro(self, ctx, data=b"sound", kind="audio/mpeg"):
+        ctx.message.attachments = [NS(size=len(data), content_type=kind, read=AsyncMock(return_value=data))]
+        return await self.run_command(self.bot.get_cog("Intro"), ctx, "intro")
+
+    async def intros(self, *titles):
+        """Music cog that plays the first title, and a member with an entrance sound: (cog, ctx, vc, sound file)"""
+        cog, ctx, vc = self.music(*titles)
+        self.bot.loop = asyncio.get_running_loop()
+        ctx.guild.voice_client = vc
+        ctx.author = NS(id=5, bot=False, guild=ctx.guild, voice=ctx.author.voice)
+        await self.upload_intro(ctx)
+        await cog.play_next(ctx)
+        return cog, ctx, vc, pathlib.Path(sys.modules["cogs.Music"].MUSIC_DIR, str(ctx.guild.id), ".intros", "5")
+
+    async def change_channel(self, member, before, after):
+        await self.bot.get_cog("Intro").on_voice_state_update(member, NS(channel=before), NS(channel=after))
+
+    async def test_intro_is_saved_and_deleted(self):
+        cog, ctx, vc, path = await self.intros()
+        intro = self.bot.get_cog("Intro")
+        self.assertIn("first 10 seconds", ctx.send.call_args.args[0])
+        self.assertEqual(path.read_bytes(), b"sound")
+        self.assertEqual(cog.saved_songs(ctx.guild.id), [])
+        await self.upload_intro(ctx, b"new", "video/mp4")
+        self.assertEqual(path.read_bytes(), b"new")
+        ctx.message.attachments = []
+        self.assertIn("You have one", await self.run_command(intro, ctx, "intro"))
+        await self.run_command(intro, ctx, "intro", "off")
+        self.assertFalse(path.exists())
+        self.assertIn("You have none", await self.run_command(intro, ctx, "intro"))
+        with self.assertRaises(commands.NoPrivateMessage):
+            for check in self.bot.get_command("intro").checks:
+                check(MagicMock(guild=None))
+
+    async def test_refused_intro_keeps_the_old_one(self):
+        cog, ctx, vc, path = await self.intros()
+        for refusal, reason in (
+                (patch("cogs.Intro.MAX_INTRO_BYTES", 4), "5 MB"),
+                (patch("cogs.Music.MAX_LIBRARY_BYTES", 9), "full"),
+                (patch("pathlib.Path.write_bytes", side_effect=OSError("disk")), "couldn't save")):
+            with refusal:
+                self.assertIn(reason, await self.upload_intro(ctx, b"other"))
+        self.assertIn("not a sound file", await self.upload_intro(ctx, b"other", None))
+        self.assertEqual([p.read_bytes() for p in path.parent.iterdir()], [b"sound"])
+
+    async def test_intro_plays_over_the_song(self):
+        cog, ctx, vc, path = await self.intros("a")
+        cog.volumes[ctx.guild.id] = 40
+        with patch("discord.FFmpegPCMAudio", side_effect=self.ffmpeg) as ffmpeg:
+            await self.change_channel(ctx.author, None, vc.channel)
+        ffmpeg.assert_called_once_with(
+            str(path), before_options=sys.modules["cogs.Music"].FILE_OPTIONS, options="-vn -t 10")
+        interlude = vc.source
+        self.assertIsInstance(interlude, discord.AudioSource)
+        self.assertIs(interlude.song, vc.played[0])
+        self.assertEqual([(c.url, c.volume) for c in interlude.clips], [(str(path), 0.4)])
+        ctx.author.id = 6
+        await self.upload_intro(ctx)
+        await self.change_channel(ctx.author, None, vc.channel)
+        self.assertIs(vc.source, interlude)
+        self.assertEqual(len(interlude.clips), 2)
+        self.assertEqual(len(vc.played), 1)
+        await self.run_command(cog, ctx, "skip")
+        for source in (interlude.song, *interlude.clips):
+            source.cleanup.assert_called_once_with()
+
+    async def test_intro_plays_only_for_people_who_arrive(self):
+        cog, ctx, vc, path = await self.intros("a")
+        person, song = ctx.author, vc.source
+        await self.change_channel(NS(id=5, bot=True, guild=ctx.guild), None, vc.channel)
+        await self.change_channel(NS(id=7, bot=False, guild=ctx.guild), None, vc.channel)  # has no sound
+        await self.change_channel(person, vc.channel, vc.channel)
+        await self.change_channel(person, None, "another")
+        await self.change_channel(person, vc.channel, None)
+        vc.is_connected.return_value = False
+        await self.change_channel(person, None, vc.channel)
+        vc.is_connected.return_value = True
+        vc.pause()
+        await self.change_channel(person, None, vc.channel)
+        self.assertTrue(vc.is_paused())
+        vc.resume()
+        cog.current[ctx.guild.id]["clip"] = 15  # !guess
+        await self.change_channel(person, None, vc.channel)
+        del cog.current[ctx.guild.id]["clip"]
+        ctx.guild.voice_client = None
+        await self.change_channel(person, None, vc.channel)
+        ctx.guild.voice_client = vc
+        self.assertIs(vc.source, song)
+        await self.change_channel(person, None, vc.channel)
+        self.assertEqual(len(vc.source.clips), 1)
+
+    async def test_intro_plays_once_a_minute(self):
+        cog, ctx, vc, path = await self.intros("a")
+        played = self.bot.get_cog("Intro").played
+        for seconds, clips in ((0, 1), (0, 1), (55, 1), (10, 2)):
+            played.update({key: when - seconds for key, when in played.items()})
+            await self.change_channel(ctx.author, None, vc.channel)
+            self.assertEqual(len(vc.source.clips), clips)
+
+    async def test_song_asked_for_during_a_lone_intro_plays_after_it(self):
+        for voice_drop in (False, True):
+            cog, ctx, vc, path = await self.intros()
+            await self.change_channel(ctx.author, None, vc.channel)
+            self.assertEqual([s.url for s in vc.source.clips], [str(path)])
+            with patch.object(cog, "search_youtube", return_value={"url": "song", "title": "song"}):
+                self.assertIn("Queued", await self.play(cog, ctx, "song"))
+            if not voice_drop:  # after one, discord.py still counts the ended sound as playing
+                vc.stop()
+            vc.play.call_args.kwargs["after"](None)
+            await asyncio.sleep(0.01)
+            self.assertEqual([s.url for s in vc.played[1:]], ["song"])
+            self.assertTrue(vc.is_playing())
+
+    async def test_two_people_arrive_while_nothing_plays(self):
+        cog, ctx, vc, path = await self.intros()
+        await self.change_channel(ctx.author, None, vc.channel)
+        ctx.author.id = 6
+        await self.upload_intro(ctx)
+        await self.change_channel(ctx.author, None, vc.channel)
+        self.assertEqual([pathlib.Path(clip.url).name for clip in vc.source.clips], ["5", "6"])
+        self.assertEqual(len(vc.played), 1)
+        self.assertEqual(vc.source.song.read(), b"")
+
+    async def test_intro_waits_until_music_was_used(self):
+        cog, ctx, vc, path = await self.intros()
+        cog.contexts.clear()
+        await self.change_channel(ctx.author, None, vc.channel)
+        self.assertEqual(vc.played, [])
+
+    async def test_failed_intro_does_not_stop_the_music(self):
+        cog, ctx, vc, path = await self.intros("a")
+        with patch("discord.FFmpegPCMAudio", side_effect=OSError("no ffmpeg")), patch("builtins.print") as log:
+            await self.change_channel(ctx.author, None, vc.channel)
+        self.assertIn("no ffmpeg", log.call_args.args[0])
+        self.assertIs(vc.source, vc.played[0])
+        self.assertTrue(vc.is_playing())
+
+    async def test_commands_during_a_lone_intro(self):
+        cog, ctx, vc, listener = self.clickable("a")
+        await cog.play_next(ctx)
+        cog.current[ctx.guild.id]["started"] -= 60
+        vc.stop()
+        await cog.play_next(ctx)
+        ctx.author = NS(id=5, bot=False, guild=ctx.guild)
+        await self.upload_intro(ctx)
+        await self.change_channel(ctx.author, None, vc.channel)
+        for name in ("pause", "loop", "nowplaying", "resume"):
+            self.assertIn("Nothing is", await self.run_command(cog, ctx, name))
+            self.assertTrue(vc.is_playing(), name)
+            self.assertFalse(cog.looping, name)
+        for name in ("pause", "skip", "loop", "stop"):
+            await self.click(ctx, f"music:{name}", 1, listener)
+        self.assertTrue(vc.is_playing())
+        self.assertFalse(cog.looping)
+        await self.run_command(cog, ctx, "volume", 40)
+        self.assertEqual(vc.source.volume, 0.4)
+        await self.run_command(cog, ctx, "skip")
+        self.assertFalse(vc.is_playing())
+
+    async def test_interlude(self):
+        class Sound(discord.AudioSource):
+            def __init__(self, *frames):
+                self.frames, self.volume, self.cleanup = list(frames), 1, MagicMock()
+
+            def read(self):
+                return self.frames.pop(0) if self.frames else b""
+
+        clips, song = [Sound(b"1"), Sound(), Sound(b"2")], Sound(b"3", b"4")
+        interlude = sys.modules["cogs.Intro"].Interlude(clips[0], song)
+        interlude.clips += clips[1:]
+        interlude.volume = 0.4
+        self.assertEqual([s.volume for s in (song, *clips)], [0.4] * 4)
+        self.assertEqual([interlude.read() for _ in range(3)], [b"1", b"2", b"3"])
+        self.assertEqual([s.cleanup.call_count for s in (song, *clips)], [0, 1, 1, 1])
+        interlude.clips.append(late := Sound(b"5"))
+        self.assertEqual([interlude.read() for _ in range(3)], [b"5", b"4", b""])
+        interlude.cleanup()
+        self.assertEqual([s.cleanup.call_count for s in (song, *clips, late)], [1] * 5)
 
     async def test_commands_are_never_slash_commands(self):
         self.assertEqual(self.bot.tree.get_commands(), [])

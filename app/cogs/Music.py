@@ -46,6 +46,7 @@ class Music(commands.Cog):
         self.connecting = set()
         self.queues = {}
         self.current = {}
+        self.contexts = {}  # guild id -> the ctx that music last played with
         self.looping = set()
         self.volumes = settings.load("volumes")
         self.alone_since = {}
@@ -152,6 +153,10 @@ class Music(commands.Cog):
         folder = pathlib.Path(MUSIC_DIR, str(guild_id))
         return sorted(p for p in folder.glob("*") if not p.name.startswith("."))
 
+    @staticmethod
+    def library_is_full():
+        return sum(p.stat().st_size for p in pathlib.Path(MUSIC_DIR).rglob("*") if p.is_file()) > MAX_LIBRARY_BYTES
+
     def find_saved(self, guild_id, query):
         """Find the saved song whose name has every word of the query"""
         wanted = self.words(query)
@@ -188,8 +193,7 @@ class Music(commands.Cog):
             folder.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(temporary.write_bytes, data)
             # Count after writing, so files saved at the same time see each other
-            used = sum(p.stat().st_size for p in pathlib.Path(MUSIC_DIR).rglob("*") if p.is_file())
-            if used > MAX_LIBRARY_BYTES:
+            if self.library_is_full():
                 await ctx.send("ℹ️ Playing it, but the library is full. `!unsave <name>` makes room.")
                 return None
             # Nothing may await between this check and the rename, or a song could be overwritten
@@ -261,6 +265,7 @@ class Music(commands.Cog):
 
     async def play_next(self, ctx):
         guild_id = ctx.guild.id
+        self.contexts[guild_id] = ctx
         # Nothing may await between the checks and vc.play, or two songs could start at once
         while True:
             vc = ctx.voice_client
@@ -424,7 +429,8 @@ class Music(commands.Cog):
 
     @commands.command(help="Pause the current song.")
     async def pause(self, ctx):
-        if ctx.voice_client and ctx.voice_client.is_playing():
+        # An entrance sound can play while there is no current song
+        if ctx.guild.id in self.current and ctx.voice_client and ctx.voice_client.is_playing():
             ctx.voice_client.pause()
             await self.show_current(ctx)
         else:
@@ -440,7 +446,7 @@ class Music(commands.Cog):
 
     @commands.command(aliases=["repeat"], help="Turn repeating the current song on or off.")
     async def loop(self, ctx):
-        if not self.is_active(ctx.voice_client):
+        if ctx.guild.id not in self.current or not self.is_active(ctx.voice_client):
             return await ctx.send("⚠️ Nothing is playing.")
         self.looping ^= {ctx.guild.id}
         await self.show_current(ctx, "🔁 Loop is on.\n" if ctx.guild.id in self.looping else "➡️ Loop is off.\n")

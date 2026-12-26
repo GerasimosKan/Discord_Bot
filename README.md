@@ -16,6 +16,7 @@ Feel free to do both  :wink::upside_down_face:
 - Music controls: queue, pause, loop and volume
 - Buttons under the current song, and a menu of radio stations and saved songs when you type `!play`
 - `!guess` plays the first 15 seconds of a saved song, and the first to type its name gets a point; `!top` shows the points
+- Entrance sounds: attach a sound file to `!intro`, and the bot plays its first 10 seconds when you join its voice channel
 - Leaves the voice channel after 5 minutes without people in it
 - Moves members who are muted for 3 minutes to the server's AFK channel; `!set_afk_timeout` changes the time
 - Weekly awards every Sunday evening: most time in voice, AFK king and top song; `!awards` shows who leads so far
