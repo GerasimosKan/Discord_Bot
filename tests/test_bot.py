@@ -1,11 +1,17 @@
 """Run from the app folder: python -m unittest discover -s ../tests"""
 import asyncio
+import concurrent.futures
 import contextlib
+import functools
 import itertools
+import os
 import pathlib
+import sqlite3
+import re
 import sys
 import tempfile
 import threading
+import time as clock
 import unicodedata
 import unittest
 from datetime import datetime, time, timedelta, timezone
@@ -48,9 +54,11 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.bot.get_cog("Music").leave_empty.cancel()
         self.bot.get_cog("Awards").every_minute.cancel()
         self.bot.get_cog("OnThisDay").daily.cancel()
+        self.bot.get_cog("Events").every_minute.cancel()
+        self.bot.get_cog("Stats").cog_unload()  # Windows cannot delete an open file
 
     async def test_all_cogs_load(self):
-        self.assertEqual(len(self.bot.cogs), 12)
+        self.assertEqual(len(self.bot.cogs), 14)
 
     async def test_revoke_needs_manage_messages(self):
         ctx = MagicMock(permissions=discord.Permissions.none())
@@ -117,7 +125,9 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.bot.user)
         page = self.bot.get_cog("Dashboard").flask_app.test_client().get("/")
         self.assertEqual(page.status_code, 200)
-        self.assertNotIn(b"/static/", page.data)
+        for name in re.findall(r"/static/[\w./-]+", page.text):
+            with self.bot.get_cog("Dashboard").flask_app.test_client().get(name) as file:
+                self.assertEqual(file.status_code, 200, name)
 
     async def test_stop_answers_when_not_connected(self):
         cog, ctx, vc = self.music()
@@ -536,7 +546,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         for name in ("../../main", "/etc/passwd", "..", ".hidden", "a" * 300, "ω" * 300, "x\0y"):
             await self.attach(cog, ctx, "x.mp3", query=name)
         folder = pathlib.Path(sys.modules["cogs.Music"].MUSIC_DIR)
-        files = [p for p in folder.rglob("*") if p.is_file()]
+        files = [p for p in folder.rglob("*") if p.is_file() and p.name != "stats.db"]
         self.assertEqual(len(files), 6)
         self.assertTrue(all(p.parent == folder / str(ctx.guild.id) for p in files))
         self.assertEqual(len(cog.saved_songs(ctx.guild.id)), 6)
@@ -1240,9 +1250,9 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.01)
         return round_
 
-    def say(self, ctx, text, user=7, bot=False, channel=None):
+    def say(self, ctx, text, user=7, bot=False, channel=None, type=discord.MessageType.default):
         author = NS(id=user, bot=bot, mention=f"<@{user}>")
-        self.bot.dispatch("message", NS(content=text, author=author, channel=channel or ctx.channel))
+        self.bot.dispatch("message", NS(content=text, author=author, channel=channel or ctx.channel, guild=ctx.guild, type=type))
 
     async def assert_no_round(self, ctx):
         await asyncio.sleep(0)
@@ -1807,6 +1817,1035 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([interlude.read() for _ in range(3)], [b"5", b"4", b""])
         interlude.cleanup()
         self.assertEqual([s.cleanup.call_count for s in (song, *clips, late)], [1] * 5)
+
+    async def test_awards_can_be_switched_off(self):
+        settings.save("awards_off", {(guild := self.server(self.person(1))).id: 1})
+        await self.restart()
+        other, cog = self.server(self.person(1)), self.bot.get_cog("Awards")
+        await self.awards_minute("2026-12-21 12:00", guild, other, minutes=2)
+        ctx = MagicMock(send=AsyncMock(), guild=guild)
+        self.assertIn("voice: <@1>, 2 min", await self.run_command(cog, ctx, "awards"))
+        await self.awards_minute("2026-12-27 18:00", guild, other)
+        guild.system_channel.send.assert_not_awaited()
+        other.system_channel.send.assert_awaited_once()
+        self.assertEqual(self.counted(guild)[0], {})  # the week ends all the same
+        await self.awards_minute("2026-12-28 12:00", guild)
+        del cog.off[guild.id]
+        await self.awards_minute("2027-01-03 18:00", guild)
+        self.assertIn("voice: <@1>, 2 min", guild.system_channel.send.call_args.args[0])
+
+    async def stats_minutes(self, day, *guilds, minutes=1, messages=(), seconds=60):
+        """Send messages of (server, person), then run the check of the statistics"""
+        cog, start = self.bot.get_cog("Stats"), datetime.fromisoformat(f"{day}Z").timestamp()
+        cog.every_minute.cancel()
+        self.bot.loop, self.bot.on_message = asyncio.get_running_loop(), AsyncMock()
+        await asyncio.sleep(0.01)  # the first runs of the other cogs, which must not see these servers
+        with patch.object(type(self.bot), "guilds", guilds), patch("cogs.Stats.time.time") as clock:
+            for minute in range(minutes):
+                clock.return_value = start + minute * seconds
+                for guild, person in messages:
+                    self.say(NS(guild=guild, channel=None), "hi", person)
+                await asyncio.sleep(0)
+                await cog.every_minute.coro(cog)
+
+    @staticmethod
+    def hour(day):
+        return int(datetime.fromisoformat(f"{day}Z").timestamp()) // 3600
+
+    async def test_stats_check_runs_every_minute(self):
+        loop = self.bot.get_cog("Stats").every_minute
+        self.assertTrue(loop.is_running())
+        self.assertEqual(loop.minutes, 1)
+        self.bot.get_cog("Stats").cog_unload()
+        await asyncio.sleep(0.01)
+        self.assertFalse(loop.is_running())
+
+    async def test_stats_count_people_per_hour_and_server(self):
+        guild, other = self.server(self.person(1), self.person(9, bot=True)), self.server(self.person(1))
+        guild.stage_channels[0].members, guild.afk_channel.members = [self.person(3)], [self.person(4)]
+        first, second = self.hour("2026-12-21 12:00"), self.hour("2026-12-21 13:00")
+        await self.stats_minutes("2026-12-21 12:58", guild, other, minutes=3, messages=[(guild, 1), (guild, 2)])
+        for restarted in (False, True):
+            if restarted:
+                await self.restart()
+            cog = self.bot.get_cog("Stats")
+            self.assertEqual(cog.hours(guild.id, 0), [(first, 4, 4), (second, 2, 2)])
+            self.assertEqual(cog.hours(guild.id, second), [(second, 2, 2)])
+            self.assertEqual(cog.hours(guild.id, 0, 1), [(first, 2, 2), (second, 1, 1)])
+            self.assertEqual(cog.hours(guild.id, 0, 4), [])  # only AFK
+            self.assertEqual(cog.members(guild.id, 0), {1: (3, 3, 0), 2: (3, 0, 0), 3: (0, 3, 0), 4: (0, 0, 3)})
+            self.assertEqual(cog.members(guild.id, second), {1: (1, 1, 0), 2: (1, 0, 0), 3: (0, 1, 0), 4: (0, 0, 1)})
+            self.assertEqual(cog.last_active(guild.id), {1: second, 2: second, 3: second})
+            self.assertEqual(cog.since(guild.id), first)
+            self.assertEqual(cog.members(other.id, 0), {1: (0, 3, 0)})
+        self.assertEqual((cog.hours(1, 0), cog.members(1, 0), cog.last_active(1), cog.since(1)), ([], {}, {}, None))
+
+    async def test_stats_count_only_messages_of_people_in_servers(self):
+        self.bot.loop, self.bot.on_message = asyncio.get_running_loop(), AsyncMock()
+        ctx, kinds = NS(guild=NS(id=5), channel=None), discord.MessageType
+        self.say(ctx, "secret", 1)
+        self.say(ctx, "an answer", 1, type=kinds.reply)
+        self.say(ctx, "", 2, type=kinds.new_member)
+        self.say(ctx, "", 2, type=kinds.poll_result)
+        self.say(ctx, "beep", 3, bot=True)
+        self.say(NS(guild=None, channel=None), "private", 1)
+        await asyncio.sleep(0)
+        self.assertEqual(self.bot.get_cog("Stats").members(5, 0), {1: (2, 0, 0)})  # at once, not after a minute
+        await self.restart()
+        self.assertEqual(self.bot.get_cog("Stats").members(5, 0), {1: (2, 0, 0)})
+        self.assertNotIn(b"secret", pathlib.Path(settings.FOLDER, "stats.db").read_bytes())
+
+    async def test_stats_go_on_in_the_same_hour_after_a_restart(self):
+        guild = self.server(self.person(1))
+        for minute in ("12:10", "12:20"):
+            await self.stats_minutes(f"2026-12-21 {minute}", guild, minutes=2, messages=[(guild, 1)])
+            await self.restart()
+        self.assertEqual(self.bot.get_cog("Stats").hours(guild.id, 0), [(self.hour("2026-12-21 12:00"), 4, 4)])
+
+    async def test_stats_do_not_count_the_time_the_computer_slept(self):
+        """discord.py runs every missed minute at once afterwards"""
+        guild = self.server(self.person(1))
+        await self.stats_minutes("2026-12-21 12:00", guild)
+        await self.stats_minutes("2026-12-21 20:00", guild, minutes=480, seconds=0.001)
+        await self.stats_minutes("2026-12-21 20:01", guild)
+        # A clock that was wrong and is set back must not stop the count
+        await self.stats_minutes("2026-12-21 15:00", guild)
+        self.assertEqual(self.bot.get_cog("Stats").members(guild.id, 0), {1: (0, 4, 0)})
+
+    async def test_stats_wait_for_an_unavailable_server(self):
+        guild, broken, other = self.server(self.person(1)), self.server(self.person(1)), self.server(self.person(1))
+        guild.unavailable, broken.voice_channels = True, None
+        await self.stats_minutes("2026-12-21 12:00", guild, broken, other, minutes=2)
+        cog = self.bot.get_cog("Stats")
+        self.assertEqual([cog.members(server.id, 0) for server in (guild, broken, other)], [{}, {}, {1: (0, 2, 0)}])
+
+    async def test_stats_survive_a_full_disk(self):
+        guild = self.server(*(NS(id=person, bot=False) for person in range(1, 400)))
+        cog = self.bot.get_cog("Stats")
+        cog.db.execute("pragma main.max_page_count = 1")  # SQLite then says that the disk is full
+        await self.stats_minutes("2026-12-21 12:00", guild, minutes=2)
+        self.assertEqual(cog.db.execute("select count(*) from main.activity").fetchone(), (0,))
+        self.assertEqual(cog.members(guild.id, 0), {person: (0, 2, 0) for person in range(1, 400)})
+        cog.db.execute("pragma main.max_page_count = 1000000")
+        await self.stats_minutes("2026-12-21 12:02", guild)
+        await self.restart()
+        self.assertEqual(self.bot.get_cog("Stats").members(guild.id, 0), {person: (0, 3, 0) for person in range(1, 400)})
+
+    async def test_damaged_stats_are_put_aside(self):
+        guild = self.server(*(NS(id=person, bot=False) for person in range(1, 2000)))
+        path = pathlib.Path(settings.FOLDER, "stats.db")
+        await self.stats_minutes("2026-12-21 12:00", guild)
+        good = path.read_bytes()
+        middle = len(good) // 2 // 4096 * 4096
+        for damaged in (b"garbage" * 1000, b"x", good[:middle], good[:middle] + b"\xff" * 4096 + good[middle + 4096:]):
+            await self.asyncTearDown()
+            path.write_bytes(damaged)
+            await self.restart()
+            self.assertEqual(pathlib.Path(f"{path}.bad").read_bytes(), damaged)
+            self.assertEqual(self.bot.get_cog("Stats").members(guild.id, 0), {})
+            await self.stats_minutes("2026-12-21 12:01", guild)
+            await self.restart()
+            self.assertEqual(len(self.bot.get_cog("Stats").members(guild.id, 0)), 1999)
+
+    async def test_stats_count_without_a_file(self):
+        blocked = pathlib.Path(settings.FOLDER, "file")
+        blocked.write_text("not a folder")
+        with patch("settings.FOLDER", str(blocked)):
+            await self.restart()
+            guild = self.server(self.person(1))
+            await self.stats_minutes("2026-12-21 12:00", guild, minutes=2, messages=[(guild, 1)])
+        self.assertEqual(self.bot.get_cog("Stats").members(guild.id, 0), {1: (2, 2, 0)})
+
+    async def test_a_busy_file_is_not_put_aside(self):
+        await self.asyncTearDown()
+        path, impatient = pathlib.Path(settings.FOLDER, "stats.db"), functools.partial(sqlite3.connect, timeout=0)
+        with contextlib.closing(sqlite3.connect(path)) as other, patch("sqlite3.connect", impatient), \
+                patch("pathlib.Path.replace") as put_aside:
+            other.execute("begin exclusive")
+            await self.restart()
+        put_aside.assert_not_called()
+
+    async def test_stats_forget_after_a_year(self):
+        guild = self.server(self.person(1))
+        now = datetime.now(timezone.utc)
+        for days in (367, 365):
+            await self.stats_minutes((now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M"), guild)
+        await self.restart()
+        cog = self.bot.get_cog("Stats")
+        self.assertEqual(cog.members(guild.id, 0), {1: (0, 1, 0)})
+        self.assertEqual(cog.since(guild.id), int(now.timestamp()) // 3600 - 365 * 24)
+
+    @staticmethod
+    def user_data(number):
+        return {"id": str(number), "username": f"user{number}", "discriminator": "0", "avatar": None}
+
+    def event_server(self, start, *people, interested=(), guild_id=None):
+        """A real server of discord.py with a channel and an event, made from what Discord sends"""
+        guild_id = guild_id or next(guild_ids)
+        self.bot._connection._add_guild_from_data({
+            "id": guild_id, "name": "Παρέα", "unavailable": False, "roles": [],
+            "channels": [{"id": guild_id * 1000, "type": 0, "name": "general", "position": 0, "permission_overwrites": []}],
+            "members": [{"user": self.user_data(person), "roles": [], "joined_at": None, "flags": 0} for person in people],
+            "guild_scheduled_events": [self.event_data(guild_id, start)]})
+        self.interested = {**getattr(self, "interested", {}), guild_id: sorted(interested)}
+        self.bot.http.request, guild = self.discord_answers, self.bot.get_guild(guild_id)
+        return guild, guild.scheduled_events[0], guild.text_channels[0]
+
+    @staticmethod
+    def event_data(guild_id, start, status=1):
+        return {"id": guild_id * 1000 + 1, "guild_id": guild_id, "name": "Βραδιά ταινίας @everyone", "status": status,
+                "scheduled_start_time": f"{start}+00:00", "privacy_level": 2, "entity_type": 3, "channel_id": None,
+                "entity_metadata": {"location": "Cinema"}}
+
+    async def discord_answers(self, route, params=None, json=None):
+        if route.path.endswith("/users"):
+            people = [person for person in self.interested[route.guild_id] if person < params.get("before", 2 ** 64)]
+            return [{"user": self.user_data(person)} for person in people[:params["limit"]]]
+        self.assertEqual((route.method, route.path), ("POST", "/channels/{channel_id}/messages"))
+        self.posts = [*getattr(self, "posts", []), (route.channel_id, json["content"], json["allowed_mentions"])]
+        if route.channel_id == getattr(self, "refused", None):
+            raise discord.Forbidden(MagicMock(status=403), "Missing Access")
+        return {"id": "1", "channel_id": route.channel_id, "author": self.user_data(1), "content": "", "attachments": [],
+                "timestamp": "2026-12-21T12:00:00+00:00", "edited_timestamp": None, "tts": False, "embeds": [],
+                "mention_everyone": False, "mentions": [], "mention_roles": [], "pinned": False, "type": 0}
+
+    async def events_minute(self, day, minutes=1):
+        """Run the check of the reminders. Returns the posts since the last time."""
+        cog, self.posts = self.bot.get_cog("Events"), []
+        cog.every_minute.cancel()
+        for minute in range(minutes):
+            now = datetime.fromisoformat(f"{day}Z") + timedelta(minutes=minute)
+            with patch("cogs.Events.discord.utils.utcnow", return_value=now):
+                await cog.every_minute.coro(cog)
+        return self.posts
+
+    async def remind(self, event, channel, day="2026-12-21 12:00"):
+        with patch("cogs.Events.discord.utils.utcnow", return_value=datetime.fromisoformat(f"{day}Z")):
+            return self.bot.get_cog("Events").remind(event, channel)
+
+    async def test_reminders_are_checked_every_minute(self):
+        loop = self.bot.get_cog("Events").every_minute
+        self.assertTrue(loop.is_running())
+        self.assertEqual(loop.minutes, 1)
+        self.bot.get_cog("Events").cog_unload()
+        await asyncio.sleep(0.01)
+        self.assertFalse(loop.is_running())
+
+    async def test_reminder_an_hour_before_an_event(self):
+        servers = [self.event_server(f"2026-12-22T{hour}:00:00", 5, 6, 8, interested=(5, 6, 7)) for hour in (20, 21)]
+        for guild, event, channel in servers:
+            self.assertFalse(self.bot.get_cog("Events").has_reminder(event.id))
+            self.assertEqual(await self.remind(event, channel), "")
+        await self.restart()
+        cog = self.bot.get_cog("Events")
+        guild, event, channel = servers[0]
+        self.assertTrue(cog.has_reminder(event.id))
+        self.assertEqual(await self.events_minute("2026-12-22 18:59"), [])  # not logged in yet
+        for hour, (guild, *_) in zip((20, 21), servers):
+            self.event_server(f"2026-12-22T{hour}:00:00", 5, 6, 8, interested=(5, 6, 7), guild_id=guild.id)
+        self.assertEqual(await self.events_minute("2026-12-22 18:59"), [])
+        (where, text, mentions), = await self.events_minute("2026-12-22 19:00", minutes=59)
+        self.assertEqual(where, channel.id)
+        for part in ("Βραδιά ταινίας", event.url, f"<t:{int(event.start_time.timestamp())}:R>", "<@5> <@6>"):
+            self.assertIn(part, text)
+        self.assertNotIn("<@7>", text)  # has left the server
+        self.assertEqual((mentions["parse"], mentions["users"]), ([], [5, 6]))
+        self.assertFalse(cog.has_reminder(event.id))
+        self.assertEqual(settings.load("reminders"), {servers[1][1].id: servers[1][2].id})
+
+    async def test_reminder_follows_an_event_that_is_moved(self):
+        guild, event, channel = self.event_server("2026-12-22T20:00:00")
+        await self.remind(event, channel)
+        tell = self.bot._connection.parsers["GUILD_SCHEDULED_EVENT_UPDATE"]
+        tell(self.event_data(guild.id, "2026-12-23T20:00:00"))
+        self.assertEqual(await self.events_minute("2026-12-22 19:30"), [])
+        tell(self.event_data(guild.id, "2026-12-22T20:00:00"))
+        self.assertEqual(len(await self.events_minute("2026-12-22 19:31")), 1)
+        tell(self.event_data(guild.id, "2026-12-23T20:00:00"))
+        self.assertEqual(await self.events_minute("2026-12-23 19:30"), [])  # only once
+
+    async def test_no_reminder_for_an_event_that_is_over_or_cancelled(self):
+        for what, day in (("running", "2026-12-22 19:30"), ("finished", "2026-12-21 13:00"), ("cancelled", "2026-12-21 13:00"),
+                          ("deleted", "2026-12-21 13:00"), ("missed", "2026-12-22 20:00")):
+            guild, event, channel = self.event_server("2026-12-22T20:00:00")
+            await self.remind(event, channel)
+            if status := {"running": 2, "finished": 3, "cancelled": 4}.get(what):
+                self.bot._connection.parsers["GUILD_SCHEDULED_EVENT_UPDATE"](
+                    self.event_data(guild.id, "2026-12-22T20:00:00", status))
+            if what == "deleted":
+                self.bot._connection.parsers["GUILD_SCHEDULED_EVENT_DELETE"](self.event_data(guild.id, "2026-12-22T20:00:00"))
+            with self.subTest(what):
+                self.assertEqual(await self.events_minute(day), [])
+                self.assertFalse(self.bot.get_cog("Events").has_reminder(event.id))
+                self.assertEqual(settings.load("reminders"), {})
+
+    async def test_reminder_waits_for_an_unavailable_server(self):
+        guild, event, channel = self.event_server("2026-12-22T20:00:00")
+        state = self.bot._connection
+        await self.remind(event, channel)
+        state.parsers["GUILD_DELETE"]({"id": guild.id, "unavailable": True})
+        self.assertEqual(await self.events_minute("2026-12-22 19:10"), [])
+        # After a new login every server is empty until Discord sends it
+        state.parsers["READY"]({"user": self.user_data(1), "application": {"id": 1, "flags": 0},
+                                "guilds": [{"id": guild.id, "unavailable": True}, {"id": 999, "unavailable": True}]})
+        state._ready_task.cancel()
+        self.event_server("2026-12-22T21:00:00", guild_id=999)
+        self.assertEqual(await self.events_minute("2026-12-22 19:11"), [])
+        self.assertTrue(self.bot.get_cog("Events").has_reminder(event.id))
+        self.event_server("2026-12-22T20:00:00", guild_id=guild.id)
+        self.assertEqual(len(await self.events_minute("2026-12-22 19:12")), 1)
+
+    async def test_reminder_of_a_new_event_that_discord_did_not_tell_yet(self):
+        guild, event, channel = self.event_server("2026-12-22T20:00:00")
+        made = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
+        event = NS(id=discord.utils.time_snowflake(made), start_time=event.start_time)
+        await self.remind(event, channel)
+        await self.events_minute("2026-12-21 12:01")
+        self.assertTrue(self.bot.get_cog("Events").has_reminder(event.id))
+        await self.events_minute("2026-12-21 13:01")
+        self.assertFalse(self.bot.get_cog("Events").has_reminder(event.id))
+
+    async def test_refused_reminder_is_not_tried_every_minute(self):
+        servers = [self.event_server("2026-12-22T20:00:00", 5, interested=[5]) for _ in range(3)]
+        for guild, event, channel in servers:
+            await self.remind(event, channel)
+        self.refused = servers[0][2].id
+        servers[1][0]._channels.clear()  # its channel was deleted
+        with patch.object(self.bot, "fetch_channel", AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "Unknown Channel"))):
+            posts = await self.events_minute("2026-12-22 19:00", minutes=3)
+        self.assertEqual([where for where, *_ in posts], [servers[0][2].id, servers[2][2].id])
+
+    async def test_reminder_that_is_removed_while_another_one_is_posted(self):
+        first, second = (self.event_server("2026-12-22T20:00:00") for _ in range(2))
+        for guild, event, channel in (first, second):
+            await self.remind(event, channel)
+        sent = AsyncMock(side_effect=lambda *_, **__: self.bot.get_cog("Events").remind(second[1], None))
+        with patch.object(type(first[2]), "send", sent), patch.object(self.bot, "fetch_channel", AsyncMock()) as fetched:
+            await self.events_minute("2026-12-22 19:00")
+        sent.assert_awaited_once()
+        fetched.assert_not_awaited()
+        self.assertEqual(settings.load("reminders"), {})
+
+    async def test_reminder_for_two_hundred_people_fits_in_a_message(self):
+        people = range(10 ** 18, 10 ** 18 + 200)
+        guild, event, channel = self.event_server("2026-12-22T20:00:00", *people, interested=people)
+        await self.remind(event, channel)
+        (_, text, mentions), = await self.events_minute("2026-12-22 19:00")
+        self.assertLessEqual(len(text), 2000)
+        names = [f"<@{person}>" for person in people]
+        shown = text.splitlines()[-1].split()
+        self.assertGreater(len(shown), 75)
+        self.assertEqual(shown, names[:len(shown)])
+        self.assertLessEqual(len(mentions["users"]), 100)  # Discord refuses more
+        self.assertLessEqual({f"<@{person}>" for person in mentions["users"][:len(shown)]}, set(names))
+
+    async def test_no_reminder_within_the_hour_and_none_after_changing_your_mind(self):
+        guild, event, channel = self.event_server("2026-12-22T20:00:00")
+        cog = self.bot.get_cog("Events")
+        for refused in ((channel, "2026-12-22 19:00"), (None, "2026-12-21 12:00")):
+            self.assertEqual(await self.remind(event, channel), "")
+            answer = await self.remind(event, *refused)
+            self.assertEqual("hour" in answer, bool(refused[0]))
+            self.assertFalse(cog.has_reminder(event.id))
+            self.assertEqual(settings.load("reminders"), {})
+        with patch("pathlib.Path.write_text", side_effect=OSError("disk")):
+            self.assertIn("until the bot restarts", await self.remind(event, channel))
+        self.assertTrue(cog.has_reminder(event.id))
+    PASSWORD = "Σουσάμι άνοιξε 7"
+    BOT, NIKOS, MARIA, ROBOT, STRANGER = (9 * 10**17 + i for i in range(5))
+
+    def page_server(self, name, *people):
+        """A server as discord.py makes it from Discord's data. The bot may do everything there, without being administrator."""
+        number = 10**18 + 100 * next(guild_ids)
+
+        def channel(offset, kind, title, **deny):
+            deny = [{"id": str(number), "type": 0, "allow": "0", "deny": str(discord.Permissions(**deny).value)}]
+            return {"id": str(number + offset), "type": kind, "name": title, "position": offset, "permission_overwrites": deny,
+                    "bitrate": 64000, "user_limit": 0}
+
+        def role(offset, title):
+            return {"id": str(number + offset), "name": title, "permissions": "0", "position": offset, "color": 0,
+                    "colors": {"primary_color": 0, "secondary_color": None, "tertiary_color": None},
+                    "hoist": False, "managed": False, "mentionable": False}
+
+        voices = {self.NIKOS: 1, self.MARIA: 3, self.ROBOT: 2}
+        silent = dict.fromkeys(("deaf", "mute", "self_deaf", "self_mute", "self_video", "suppress"), False)
+        guild = discord.Guild(state=self.bot._connection, data={
+            "id": str(number), "name": name, "afk_channel_id": str(number + 3),
+            "roles": [role(0, "@everyone"), role(20, "Bot"), role(21, "Κιθάρα"), role(22, "Gamer")],
+            "channels": [channel(1, 2, "Σαλόνι"), channel(2, 2, "Kitchen", connect=True), channel(3, 2, "Away"),
+                         channel(4, 13, "Stage"),
+                         channel(11, 0, "general"), channel(12, 0, "secret", view_channel=True),
+                         channel(13, 0, "rules", send_messages=True),
+                         channel(14, 0, "quiet", send_polls=True, mention_everyone=True, read_message_history=True)],
+            "members": [{"user": self.page_user(person), "joined_at": "2024-05-01T10:00:00+00:00", "deaf": False, "mute": False,
+                         "flags": 0,
+                         "roles": [str(number + offset) for offset in ((20,) if person == self.BOT else (21, 22))]}
+                        for person in (self.BOT, *people)],
+            "voice_states": [{"user_id": str(person), "channel_id": str(number + voices[person]), "session_id": "x", **silent}
+                             for person in people if person in voices]})
+        self.bot._connection._add_guild(guild)
+        self.allow(guild)
+        return guild
+
+    def page_user(self, person):
+        name = {self.BOT: "Βοηθός", self.NIKOS: "Νίκος", self.MARIA: "maria", self.ROBOT: "Robot",
+                self.STRANGER: "Stranger"}[person]
+        return {"id": str(person), "username": f"user{person}", "global_name": name, "discriminator": "0", "avatar": None,
+                "bot": person in (self.BOT, self.ROBOT)}
+
+    @staticmethod
+    def allow(guild, **changes):
+        """Give the role of the bot every permission except administrator and these given as False"""
+        permissions = discord.Permissions.all()
+        permissions.update(administrator=False, **changes)
+        guild.get_role(guild.id + 20)._permissions = permissions.value
+
+    async def new_dashboard(self, password=PASSWORD):
+        with patch.dict("os.environ", {} if password is None else {"DASHBOARD_PASSWORD": password}), patch("threading.Thread"):
+            if password is None:
+                os.environ.pop("DASHBOARD_PASSWORD", None)
+            await self.bot.reload_extension("cogs.Dashboard")
+        self.browser = self.new_browser()
+
+    def new_browser(self):
+        return self.bot.get_cog("Dashboard").flask_app.test_client()
+
+    async def dashboard(self):
+        """The web page of a bot in two servers, with somebody who is logged in. Only Discord's side is not real."""
+        self.bot.loop, self.bot._ready, self.log = asyncio.get_running_loop(), asyncio.Event(), []
+        self.bot._ready.set()
+        patcher = patch("builtins.print", lambda *texts, **options: self.log.append(" ".join(map(str, texts))))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.bot._connection.user = discord.ClientUser(state=self.bot._connection, data=self.page_user(self.BOT))
+        self.now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        self.fake_discord()
+        await self.new_dashboard()
+        guild = self.page_server("Παρέα", self.NIKOS, self.MARIA, self.ROBOT)
+        other = self.page_server("another", self.STRANGER)
+        self.assertEqual(await self.web("/login", {"password": self.PASSWORD}), (200, {}))
+        return guild, other
+
+    def fake_discord(self):
+        """Discord's side: the scheduled events are in self.planned, and every request that changes something in self.sent"""
+        self.sent, self.planned, self.lists, self.refusals, http = [], {}, 0, {}, self.bot.http
+
+        def refuse(name):
+            if name in self.refusals:
+                raise self.refusals[name]
+
+        async def get_scheduled_events(guild_id, with_counts):
+            self.lists += 1
+            refuse("list")
+            return [event if with_counts else {**event, "user_count": 0}
+                    for event in self.planned.values() if event["guild_id"] == str(guild_id)]
+
+        async def get_scheduled_event(guild_id, event_id, with_counts):
+            if str(event_id) not in self.planned:
+                raise discord.NotFound(NS(status=404, reason="no"), {"code": 10070, "message": "Unknown Guild Scheduled Event"})
+            return self.planned[str(event_id)]
+
+        async def create_guild_scheduled_event(guild_id, *, reason, **payload):
+            refuse("event")
+            self.sent.append(payload)
+            return self.planned[str(self.plan(guild_id, **payload))]
+
+        async def edit_scheduled_event(guild_id, event_id, *, reason, **payload):
+            refuse("event")
+            self.sent.append(payload)
+            return self.planned[str(event_id)] | payload
+
+        async def get_scheduled_event_users(guild_id, event_id, limit, with_member, before=None, after=None):
+            self.assertEqual(guild_id, int(self.planned[str(event_id)]["guild_id"]))
+            self.assertEqual(limit, 100)  # as many as there are, not the number from a minute ago
+            return [{"user": self.page_user(person)} for person in (self.STRANGER, self.NIKOS)]
+
+        async def send_message(channel_id, *, params):
+            refuse("message")
+            self.sent.append((channel_id, params.payload))
+            return {"id": "1", "type": 0, "content": "", "author": self.page_user(self.BOT), "attachments": [], "embeds": [],
+                    "tts": False,
+                    "edited_timestamp": None, "pinned": False, "mention_everyone": False, "mentions": [], "mention_roles": []}
+
+        for fake in (get_scheduled_events, get_scheduled_event, create_guild_scheduled_event, edit_scheduled_event,
+                     get_scheduled_event_users, send_message):
+            setattr(http, fake.__name__, fake)
+
+    def plan(self, guild_id, hours=24, **data):
+        """An event that is already in Discord, by default in the first voice channel tomorrow. Returns its id."""
+        number = 5 * 10**17 + next(guild_ids)
+        data = {"id": str(number), "guild_id": str(guild_id), "channel_id": str(guild_id + 1), "creator_id": str(self.BOT),
+                "name": "Movie night", "description": None, "scheduled_start_time": self.at(hours), "scheduled_end_time": None,
+                "privacy_level": 2, "status": 1, "entity_type": 2, "entity_id": None, "entity_metadata": None,
+                "user_count": 3} | data
+        self.planned[str(number)] = data
+        # What discord.py keeps has no numbers of people
+        kept = {key: value for key, value in data.items() if key != "user_count"}
+        self.bot._connection.parse_guild_scheduled_event_create(kept)
+        return number
+
+    def at(self, hours):
+        """A time as the page sends it, so many hours from now"""
+        return (self.now + timedelta(hours=hours)).isoformat().replace("+00:00", ".000Z")
+
+    async def press(self, guild, path, **body):
+        """Use the page: (status, message, state)"""
+        status, answer = await self.web(f"/api/servers/{guild.id}/{path}", body)
+        self.assertEqual("server" in answer, status == 200)
+        return status, answer["message"], answer.get("server")
+
+    def evening(self, **changes):
+        """What the page sends for a new event"""
+        return {"name": "Βραδιά ταινίας", "description": "", "start": self.at(24), "end": None, "channel": None,
+                "location": None,
+                "announce": None, "remind": False} | changes
+
+    async def web(self, path, body=None, browser=None, **options):
+        """What the page gets for a GET, or for a POST when there is a body: (status, answer)"""
+        browser = browser or self.browser
+        if body is not None:
+            options = {"json": body, "method": "POST"} | options
+        answer = await asyncio.to_thread(browser.open, path, **options)
+        self.headers = answer.headers
+        self.assertIn("default-src 'none'; script-src 'self'; style-src 'self';", answer.headers["Content-Security-Policy"])
+        if answer.status_code >= 400:
+            self.assertEqual(list(answer.get_json()), ["message"])
+        return answer.status_code, answer.get_json(silent=True)
+
+    async def test_page_needs_a_login(self):
+        guild, other = await self.dashboard()
+        old = self.browser
+        self.assertEqual(await self.web("/api/servers"),
+                         (200, [{"id": str(other.id), "name": "another"}, {"id": str(guild.id), "name": "Παρέα"}]))
+        await self.new_dashboard()  # as after a restart
+        forged = self.new_browser()
+        forged.set_cookie("session", "eyJ1c2VyIjp0cnVlfQ.aU8AAA.AAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        old_cookie = self.new_browser()
+        old_cookie.set_cookie("session", old.get_cookie("session").value)
+        rules, checked = self.bot.get_cog("Dashboard").flask_app.url_map, 0
+        for rule in rules.iter_rules():
+            if rule.endpoint in ("home", "login", "logout", "static"):
+                continue
+            path = re.sub(r"<any\((\w+)[^>]*>", r"\1", rule.rule)
+            path = path.replace("<guild_id>", str(guild.id)).replace("<member_id>", str(self.NIKOS))
+            for browser in (self.new_browser(), forged, old_cookie):
+                self.assertEqual((await self.web(path, {} if "POST" in rule.methods else None, browser))[0], 401, path)
+            checked += 1
+        self.assertGreater(checked, 5)
+        self.assertEqual((await self.web("/api/nonsense"))[0], 404)
+
+    async def test_page_password(self):
+        await self.dashboard()
+        await self.new_dashboard()
+        for wrong in ("", "Σουσάμι άνοιξε", self.PASSWORD + " ", self.PASSWORD.upper(), None, True, 7, [self.PASSWORD], {},
+                      "\ud800"):
+            self.bot.get_cog("Dashboard").wrong.clear()
+            self.assertEqual(await self.web("/login", {"password": wrong}), (403, {"message": "Wrong password."}), repr(wrong))
+            self.assertEqual((await self.web("/api/servers"))[0], 401)
+        self.assertEqual((await self.web("/login", {}))[0], 403)
+        self.assertEqual(await self.web("/login", {"password": self.PASSWORD}), (200, {}))
+        self.assertEqual((await self.web("/api/servers"))[0], 200)
+        self.assertEqual(await self.web("/logout", {}), (200, {}))
+        self.assertEqual((await self.web("/api/servers"))[0], 401)
+        self.assertNotIn("Σουσάμι", str(self.log))
+
+    async def test_page_without_a_long_password_lets_nobody_in(self):
+        await self.dashboard()
+        for password in (None, "", " " * 11, "elevenchars", "ω" * 11):
+            await self.new_dashboard(password)
+            for typed in (password, "", None):
+                status, answer = await self.web("/login", {"password": typed})
+                self.assertEqual(status, 403, repr(password))
+                self.assertRegex(answer["message"], "DASHBOARD_PASSWORD.*12.*restart")
+            self.assertEqual((await self.web("/api/servers"))[0], 401)
+        await self.new_dashboard("twelve chars")
+        self.assertEqual((await self.web("/login", {"password": "twelve chars"}))[0], 200)
+
+    async def try_password(self, address, password="wrong", later=0, **options):
+        """Log in through the proxy, which adds the real address at the end"""
+        with patch("cogs.Dashboard.time.time", return_value=datetime.now().timestamp() + later):
+            status, answer = await self.web("/login", {"password": password}, self.new_browser(),
+                                            headers={"X-Forwarded-For": address}, **options)
+        return status, answer.get("message")
+
+    async def test_page_slows_down_guessing_from_one_address(self):
+        await self.dashboard()
+        for forged in range(5):
+            self.assertEqual((await self.try_password(f"10.0.0.{forged}, 1.2.3.4"))[0], 403)
+        self.assertIn("1.2.3.4", self.log[-1])
+        for password in ("wrong", self.PASSWORD):
+            status, message = await self.try_password("9.9.9.9, 1.2.3.4", password, later=10 * 60)
+            self.assertEqual(status, 429)
+            self.assertRegex(message, r"\b5 min")
+        self.assertEqual((await self.try_password('"x, 1.2.3.4'))[0], 429)  # a quotation mark does not hide the address
+        self.assertEqual((await self.try_password("1.2.3.5", self.PASSWORD))[0], 200)
+        self.assertEqual((await self.try_password("1.2.3.4", self.PASSWORD, later=15 * 60 + 1))[0], 200)
+
+    async def test_page_slows_down_guessing_from_everywhere(self):
+        await self.dashboard()
+        for number in range(100):
+            self.assertEqual((await self.try_password(f"{number} " + "x" * 900))[0], 403)
+        for number in range(3):
+            self.assertEqual((await self.try_password(f"1.2.3.{number}", self.PASSWORD))[0], 429)
+        self.assertEqual((await self.web("/api/servers"))[0], 200)
+        self.assertLessEqual(len(self.bot.get_cog("Dashboard").wrong), 100)
+        self.assertLess(max(map(len, self.log)), 200)
+        self.assertEqual((await self.try_password("1.2.3.4", self.PASSWORD, later=15 * 60 + 1))[0], 200)
+        await self.try_password("1.2.3.4", later=15 * 60 + 1)
+        self.assertEqual(len(self.bot.get_cog("Dashboard").wrong), 1)
+
+    async def test_page_cookie(self):
+        await self.dashboard()
+        for scheme, secure in (("https", True), ("http", False)):
+            browser = self.new_browser()
+            await self.web("/login", {"password": self.PASSWORD}, browser, headers={"X-Forwarded-Proto": scheme})
+            cookie = self.headers["Set-Cookie"]
+            self.assertIn("HttpOnly", cookie)
+            self.assertIn("SameSite=Lax", cookie)
+            self.assertEqual("Secure" in cookie, secure)
+        for days, status in ((6.9, 200), (7.1, 401)):
+            with patch("cogs.Dashboard.time.time", return_value=datetime.now().timestamp() + days * 24 * 60 * 60):
+                self.assertEqual((await self.web("/api/servers"))[0], status)
+                self.assertNotIn("Set-Cookie", self.headers)
+
+    async def test_page_takes_only_json(self):
+        await self.dashboard()
+        password = {"password": self.PASSWORD}
+        for options, status in (({"data": password}, 415), ({"data": '{"password": 1}', "content_type": "text/plain"}, 415),
+                                ({"data": "{"}, 400), ({"json": [password]}, 400), ({"data": "null"}, 400),
+                                ({"data": "[" * 19_000}, 400),
+                                ({"json": {"password": "x" * 20_000}}, 413)):
+            if isinstance(options.get("data"), str):
+                options = {"content_type": "application/json"} | options
+            for path in ("/login", "/logout"):
+                self.assertEqual((await self.web(path, method="POST", **options))[0], status, str(options)[:60])
+        self.assertEqual((await self.web("/api/servers"))[0], 200)
+        self.assertEqual((await self.web("/login"))[0], 405)
+
+    async def test_page_headers(self):
+        await self.dashboard()
+        for path in ("/", "/api/servers", "/api/servers/1", "/static/nothing.js"):
+            await self.web(path)
+            self.assertIn("form-action 'none'; frame-ancestors 'none'", self.headers["Content-Security-Policy"])
+            self.assertEqual(self.headers["X-Content-Type-Options"], "nosniff")
+            self.assertEqual(self.headers["Referrer-Policy"], "no-referrer")
+            self.assertEqual(self.headers.get("Cache-Control") == "no-store", "static" not in path)
+
+    async def test_page_state(self):
+        guild, other = await self.dashboard()
+        settings.save("onthisday", {guild.id: guild.id + 11})
+        number = self.plan(guild.id, description="Bring *popcorn*", scheduled_end_time=self.at(26))
+        elsewhere = self.plan(guild.id, 2, status=2, entity_type=3, channel_id=None, entity_metadata={"location": "Πλατεία"})
+        self.plan(guild.id, status=3), self.plan(guild.id, status=4), self.plan(other.id)
+        self.bot.get_cog("AutoAFK").afk_timeouts[guild.id] = 30
+        self.bot.get_cog("OnThisDay").channels[guild.id] = guild.id + 11
+        self.bot.get_cog("Awards").off[guild.id] = 1
+        self.bot.get_cog("Events").reminders[number] = guild.id + 11
+        status, state = await self.web(f"/api/servers/{guild.id}")
+        utc = {hours: self.at(hours).replace(".000Z", "+00:00") for hours in (2, 24, 26)}
+        self.assertEqual((status, state), (200, {
+            "name": "Παρέα", "people": 2,
+            "in_voice": [{"channel": "Σαλόνι", "people": ["Νίκος"]}, {"channel": "Away", "people": ["maria"]}],
+            "events": [
+                {"id": str(elsewhere), "name": "Movie night", "description": "", "start": utc[2], "end": None, "channel": None,
+                 "location": "Πλατεία", "running": True, "interested": 3,
+                 "url": f"https://discord.com/events/{guild.id}/{elsewhere}", "reminder": False},
+                {"id": str(number), "name": "Movie night", "description": "Bring *popcorn*", "start": utc[24], "end": utc[26],
+                 "channel": str(guild.id + 1),
+                 "location": None, "running": False, "interested": 3, "url": f"https://discord.com/events/{guild.id}/{number}",
+                 "reminder": True}],
+            "voice_channels": [{"id": str(guild.id + offset), "name": name}
+                               for offset, name in ((1, "Σαλόνι"), (2, "Kitchen"), (3, "Away"), (4, "Stage"))],
+            "text_channels": [{"id": str(guild.id + offset), "name": name} for offset, name in ((11, "general"), (14, "quiet"))],
+            "may": {"events": True, "everyone": True, "polls": True},
+            "settings": {"afk_timeout": 30, "afk_channel": "Away", "memory_channel": str(guild.id + 11), "awards": False}}))
+        self.allow(guild, create_events=False, mention_everyone=False, send_polls=False)
+        for kept in self.bot.get_cog("AutoAFK").afk_timeouts, self.bot.get_cog("OnThisDay").channels, self.bot.get_cog("Awards").off:
+            del kept[guild.id]
+        guild._afk_channel_id = None
+        status, state = await self.web(f"/api/servers/{guild.id}")
+        self.assertEqual(state["may"], {"events": False, "everyone": False, "polls": False})
+        self.assertEqual(state["settings"], {"afk_timeout": 3, "afk_channel": None, "memory_channel": None, "awards": True})
+
+    async def test_page_cannot_reach_into_another_server(self):
+        guild, other = await self.dashboard()
+        mine, theirs = self.plan(guild.id), self.plan(other.id)
+        self.assertEqual((await self.web(f"/api/servers/{guild.id}/events/{mine}/people"))[0], 200)
+        for path in (f"events/{theirs}/people", "events/1/people", f"members/{self.STRANGER}?days=7",
+                     f"members/{self.ROBOT}?days=7", "members/x?days=7"):
+            self.assertEqual((await self.web(f"/api/servers/{guild.id}/{path}"))[0], 404, path)
+        for path in (f"events/{theirs}", f"events/{theirs}/start", f"events/{theirs}/cancel", f"events/0{mine}/start",
+                     "events/x/end"):
+            self.assertEqual((await self.press(guild, path, **self.evening(location="Park", end=self.at(25))))[0], 404, path)
+        for server in ("1", "x", f"0{guild.id}", f"+{guild.id}", "-1", "9" * 5000):
+            self.assertEqual((await self.web(f"/api/servers/{server}"))[0], 404, server[:9])
+            self.assertEqual((await self.web(f"/api/servers/{server}/settings", {"awards": False}))[0], 404, server[:9])
+        # A channel of the other server, of the wrong kind, a number instead of text, and nonsense
+        poll = {"question": "When?", "answers": ["Friday", "Sunday"], "days": 1, "multiple": False}
+        for channel in (str(other.id + 11), str(guild.id + 1), guild.id + 11, "", "x", True, [str(guild.id + 11)], {}):
+            for path, body in (("message", {"text": "hi", "everyone": False}), ("poll", poll)):
+                self.assertEqual((await self.press(guild, path, channel=channel, **body))[0], 400, channel)
+            self.assertEqual((await self.press(guild, "settings", memory_channel=channel))[0], 400, channel)
+            self.assertEqual((await self.press(guild, "events",
+                                               **self.evening(channel=str(guild.id + 1), announce=channel)))[0], 400, channel)
+        for channel in (str(other.id + 1), str(guild.id + 11), guild.id + 1, "", True, {}):
+            for path in ("events", f"events/{mine}"):
+                self.assertEqual((await self.press(guild, path, **self.evening(channel=channel)))[0], 400, channel)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.bot.get_cog("OnThisDay").channels, {})
+
+    async def test_page_creates_events(self):
+        guild, other = await self.dashboard()
+        places = (({"channel": str(guild.id + 1)}, {"entity_type": 2, "channel_id": guild.id + 1}),
+                  ({"channel": str(guild.id + 4), "end": self.at(26)},
+                   {"entity_type": 1, "channel_id": guild.id + 4, "scheduled_end_time": self.at(26)}),
+                  ({"location": " Πλατεία ", "end": self.at(26), "description": "Με ποπ κορν"},
+                   {"entity_type": 3, "entity_metadata": {"location": "Πλατεία"}, "scheduled_end_time": self.at(26),
+                    "description": "Με ποπ κορν"}))
+        for place, wanted in places:
+            status, message, state = await self.press(guild, "events", **self.evening(**place))
+            self.assertEqual(status, 200, message)
+            self.assertIn("Βραδιά ταινίας", message)
+            self.assertEqual({key: value.replace("+00:00", ".000Z") if "time" in key else value
+                              for key, value in self.sent.pop().items()},
+                             {"name": "Βραδιά ταινίας", "scheduled_start_time": self.at(24), "privacy_level": 2} | wanted)
+            self.assertEqual(self.sent, [])
+        self.assertEqual([event["name"] for event in state["events"]], ["Βραδιά ταινίας"] * 3)
+        self.assertEqual(sum("Βραδιά" in line and "Παρέα" in line for line in self.log), 3)
+
+    async def test_page_refuses_events_that_make_no_sense(self):
+        guild, other = await self.dashboard()
+        room = {"channel": str(guild.id + 1)}
+        number = self.plan(guild.id)
+        for wrong in ({"name": ""}, {"name": "  "}, {"name": "x" * 101}, {"name": None}, {"name": 5},
+                      {"description": "x" * 1001}, {"description": None},
+                      {"start": self.at(-1)}, {"start": None}, {"start": ""}, {"start": "tomorrow"}, {"start": 1800000000},
+                      {"start": True}, {"start": [self.at(1)]},
+                      {"start": self.at(24).rstrip("Z")}, {"start": "2030-02-30T10:00:00Z"},
+                      {"start": "9999-12-31T23:59:59-10:00"}, {"start": "0001-01-01T00:00:00+10:00"},
+                      {"end": self.at(24)}, {"end": self.at(23)}, {"end": "later"}, {"end": False}, {"end": ""},
+                      {"channel": None}, {"location": "Park", "end": self.at(25)}, {"channel": None, "location": "Park"},
+                      {"channel": None, "location": "  ", "end": self.at(25)},
+                      {"channel": None, "location": "x" * 101, "end": self.at(25)},
+                      {"channel": None, "location": 5, "end": self.at(25)},
+                      {"remind": 1}, {"remind": None}, {"remind": "yes"}, {"remind": True}):
+            for path in ("events", f"events/{number}"):
+                status, message, _ = await self.press(guild, path, **self.evening(**room | wrong))
+                self.assertEqual(status, 400, (path, wrong, message))
+        self.assertEqual(self.sent, [])
+
+    async def test_page_announces_and_reminds(self):
+        guild, other = await self.dashboard()
+        room, reminders = {"channel": str(guild.id + 1), "announce": str(guild.id + 11)}, self.bot.get_cog("Events")
+        for remind in (False, True):
+            status, message, state = await self.press(guild, "events", **self.evening(**room, remind=remind))
+            _, (channel, post) = self.sent
+            self.assertEqual((channel, post["content"], post["allowed_mentions"]),
+                             (guild.id + 11, state["events"][-1]["url"], {"parse": []}))
+            self.assertEqual(state["events"][-1]["reminder"], remind)
+            self.sent.clear()
+        status, message, state = await self.press(guild, "events",
+                                                  **self.evening(**room, remind=True, start=self.at(0.9), name="Soon"))
+        self.assertIn("no reminder", message)
+        self.assertEqual([(event["name"], event["reminder"]) for event in state["events"]][0], ("Soon", False))
+        # Refused before there is an event
+        self.sent.clear()
+        for offset in (12, 13):
+            self.assertEqual((await self.press(guild, "events",
+                                               **self.evening(**room | {"announce": str(guild.id + offset)})))[0], 403)
+        self.assertEqual(self.sent, [])
+        # Refused by Discord after the event was made: whoever tries again would make a second one
+        self.refusals["message"] = self.no(403, 50013, "Missing Permissions")
+        status, message, state = await self.press(guild, "events", **self.evening(**room))
+        self.assertEqual((status, len(state["events"])), (200, 4))
+        self.assertRegex(message, "created.*could not.*general.*Missing Permissions")
+
+    async def test_page_changes_events(self):
+        guild, other = await self.dashboard()
+        number, reminders = self.plan(guild.id), self.bot.get_cog("Events")
+        # From voice to elsewhere and back; discord.py leaves the kind out if it is not told
+        status, message, state = await self.press(guild, f"events/{number}",
+                                                  **self.evening(start=self.at(48), end=self.at(50), location="Park",
+                                                                 description="x"))
+        self.assertEqual(status, 200, message)
+        payload = self.sent.pop()
+        self.assertEqual((payload["entity_type"], payload["channel_id"], payload["entity_metadata"]),
+                         (3, None, {"location": "Park"}))
+        self.assertEqual((payload["name"], payload["description"]), ("Βραδιά ταινίας", "x"))
+        self.planned[str(number)] |= {"entity_type": 3, "channel_id": None, "entity_metadata": {"location": "Park"},
+                                      "scheduled_end_time": self.at(50)}
+        self.assertEqual((await self.press(guild, f"events/{number}", **self.evening(channel=str(guild.id + 4))))[0], 200)
+        payload = self.sent.pop()
+        self.assertEqual((payload["entity_type"], payload["channel_id"], payload["entity_metadata"],
+                          payload["scheduled_end_time"], payload["description"]),
+                         (1, guild.id + 4, None, None, None))
+        # The reminder stays where it was, and can be taken away
+        reminders.reminders[number] = guild.id + 11
+        body = self.evening(channel=str(guild.id + 1))
+        del body["announce"]
+        for remind in (True, False):
+            status, message, state = await self.press(guild, f"events/{number}", **body | {"remind": remind})
+            self.assertEqual((status, state["events"][0]["reminder"]), (200, remind))
+        self.assertTrue(all(isinstance(request, dict) for request in self.sent))  # nothing was posted
+        # The bot posted the reminder while the window was open, which has no field for a channel
+        status, message, _ = await self.press(guild, f"events/{number}", **body | {"remind": True})
+        self.assertEqual((status, "Untick" in message), (400, True), message)
+
+    async def test_page_changes_a_running_event(self):
+        """Its start is over, but it can still get another name or end"""
+        guild, other = await self.dashboard()
+        number = self.plan(guild.id, -1, status=2)
+        body = self.evening(channel=str(guild.id + 1), start=self.at(-1), end=self.at(1))
+        self.assertEqual((await self.press(guild, f"events/{number}", **body))[0], 200)
+        self.assertNotIn("scheduled_start_time", self.sent.pop())
+        for wrong in ({"start": self.at(-2)}, {"end": self.at(-0.5)}):
+            self.assertEqual((await self.press(guild, f"events/{number}", **body | wrong))[0], 400)
+        self.assertEqual(self.sent, [])
+
+    async def test_page_starts_ends_and_cancels_events(self):
+        guild, other = await self.dashboard()
+        for status, allowed in ((1, {"start": 2, "cancel": 4}), (2, {"end": 3})):
+            for action in ("start", "end", "cancel"):
+                number = self.plan(guild.id, status=status)
+                self.bot.get_cog("Dashboard").fetched.clear()  # as if the page had shown it already
+                answer, message, _ = await self.press(guild, f"events/{number}/{action}")
+                self.assertEqual((answer, self.sent),
+                                 ((200, [{"status": allowed[action]}]) if action in allowed else (409, [])),
+                                 (status, action, message))
+                self.sent.clear()
+        # Somebody ended it in Discord a moment ago
+        number = self.plan(guild.id, status=2)
+        self.bot.get_cog("Dashboard").fetched.clear()
+        await self.web(f"/api/servers/{guild.id}")
+        self.planned[str(number)] = self.planned[str(number)] | {"status": 3}
+        self.assertEqual((await self.press(guild, f"events/{number}/end"))[0], 409)
+        number = self.plan(guild.id)
+        self.assertIn(str(number), str(await self.web(f"/api/servers/{guild.id}")))
+        del self.planned[str(number)]
+        self.assertEqual((await self.press(guild, f"events/{number}/start"))[0], 404)
+        self.assertNotIn(str(number), str(await self.web(f"/api/servers/{guild.id}")))
+        self.assertEqual((await self.press(guild, f"events/{number}/delete"))[0], 404)
+
+    async def test_page_forgets_the_events_from_before_a_change(self):
+        """Another open page reads itself again while the change runs"""
+        guild, other = await self.dashboard()
+        ask, read, go_on = self.bot.http.get_scheduled_event, self.bot.http.get_scheduled_events, asyncio.Event()
+
+        async def slowly(*details, **options):
+            events = await read(*details, **options)
+            self.bot.http.get_scheduled_events = read
+            await go_on.wait()
+            return events
+
+        for listed in (read, slowly):
+            number, pages = self.plan(guild.id), []
+            self.bot.get_cog("Dashboard").fetched.clear()
+            go_on.clear()
+
+            async def meanwhile(*details, **options):
+                self.bot.http.get_scheduled_events = listed
+                pages.append(asyncio.create_task(self.web(f"/api/servers/{guild.id}")))
+                await (pages[0] if listed is read else asyncio.sleep(0.3))
+                event = await ask(*details, **options)
+                self.planned[str(number)] = event | {"status": 4}
+                return event
+
+            self.bot.http.get_scheduled_event = meanwhile
+            status, message, state = await self.press(guild, f"events/{number}/cancel")
+            self.assertEqual((status, state["events"]), (200, []))
+            go_on.set()
+            self.assertIn(str(number), str(await pages[0]))
+            self.assertNotIn(str(number), str(await self.web(f"/api/servers/{guild.id}")))
+
+    async def test_page_asks_for_the_permission_that_an_event_needs(self):
+        guild, other = await self.dashboard()
+        mine, theirs = self.plan(guild.id), self.plan(guild.id, creator_id=str(self.NIKOS))
+        voice, elsewhere = {"channel": str(guild.id + 1)}, {"location": "Park", "end": self.at(25)}
+        for missing, path, place, name in ((["create_events"], "events", voice, "Create Events"),
+                                           (["create_events"], "events", elsewhere, "Create Events"),
+                                           (["create_events"], f"events/{mine}", voice, None),
+                                           (["manage_events"], "events", voice, None),
+                                           (["manage_events"], f"events/{mine}", voice, None),
+                                           (["manage_events"], f"events/{theirs}", voice, "Manage Events"),
+                                           (["manage_events"], f"events/{theirs}/cancel", {}, "Manage Events"),
+                                           (["manage_events"], f"events/{mine}/cancel", {}, None),
+                                           (["create_events", "manage_events"], f"events/{mine}/start", {}, "Manage Events"),
+                                           ([], "events", {"channel": str(guild.id + 2)}, "Connect")):
+            self.allow(guild, **dict.fromkeys(missing, False))
+            status, message, _ = await self.press(guild, path, **self.evening(**place))
+            self.assertEqual(status, 403 if name else 200, (missing, path, message))
+            self.assertIn(name or "", message)
+
+    async def test_page_asks_discord_for_the_interested_once_a_minute(self):
+        guild, other = await self.dashboard()
+        number = self.plan(guild.id)
+
+        async def interested(later=0):
+            with patch("cogs.Dashboard.time.time", return_value=datetime.now().timestamp() + later):
+                return [event["interested"] for event in (await self.web(f"/api/servers/{guild.id}"))[1]["events"]]
+
+        for later, lists in ((0, 1), (50, 1), (61, 2)):
+            self.assertEqual((await interested(later), self.lists), ([3], lists))
+        # Without the numbers when Discord does not answer, and not again at once
+        self.refusals["list"] = self.no(500, 0, "")
+        for later, lists in ((130, 3), (150, 3)):
+            self.assertEqual((await interested(later), self.lists), ([0], lists))
+        self.refusals.clear()
+        await self.press(guild, f"events/{number}/start")
+        self.assertEqual(self.lists, 4)
+        self.assertEqual(await self.web(f"/api/servers/{guild.id}/events/{number}/people"), (200, ["Stranger", "Νίκος"]))
+
+    async def test_page_writes_messages(self):
+        guild, other = await self.dashboard()
+        channel = str(guild.id + 11)
+        for text, everyone, content, mentions in (("  Καλησπέρα @everyone <@1>\n", False, "Καλησπέρα @everyone <@1>", []),
+                                                  ("x" * 2000, False, "x" * 2000, []),
+                                                  ("Movie at 9", True, "@everyone Movie at 9", ["everyone"]),
+                                                  ("Hey @everyone!", True, "Hey @everyone!", ["everyone"])):
+            status, message, _ = await self.press(guild, "message", channel=channel, text=text, everyone=everyone)
+            self.assertEqual(status, 200, message)
+            self.assertIn("general", message)
+            sent, payload = self.sent.pop()
+            self.assertEqual((sent, payload["content"], payload["allowed_mentions"]),
+                             (guild.id + 11, content, {"parse": mentions}))
+        self.assertNotIn("Movie at 9", str(self.log))
+        for wrong in ({"text": ""}, {"text": " \n"}, {"text": "x" * 2001}, {"text": None}, {"text": ["x"]}, {"everyone": 1},
+                      {"everyone": None}, {"everyone": "true"},
+                      {"text": "x" * 1995, "everyone": True}):
+            self.assertEqual((await self.press(guild, "message",
+                                               **{"channel": channel, "text": "x", "everyone": False} | wrong))[0], 400, wrong)
+        quiet = str(guild.id + 14)
+        for offset, everyone, name in ((12, False, "View Channel"), (13, False, "Send Messages"),
+                                       (14, True, "Mention Everyone")):
+            status, message, _ = await self.press(guild, "message", channel=str(guild.id + offset), text="x", everyone=everyone)
+            self.assertEqual(status, 403)
+            self.assertIn(name, message)
+        self.assertEqual(self.sent, [])
+
+    async def test_page_starts_polls(self):
+        guild, other = await self.dashboard()
+        good = {"channel": str(guild.id + 11), "question": "Ποια μέρα;", "answers": ["Παρασκευή", " Σάββατο "], "days": 2,
+                "multiple": True}
+        status, message, _ = await self.press(guild, "poll", **good)
+        self.assertEqual(status, 200, message)
+        channel, payload = self.sent.pop()
+        poll = payload["poll"]
+        self.assertEqual((channel, poll["question"]["text"], poll["duration"], poll["allow_multiselect"],
+                          [a["poll_media"]["text"] for a in poll["answers"]]),
+                         (guild.id + 11, "Ποια μέρα;", 48, True, ["Παρασκευή", "Σάββατο"]))
+        for wrong in ({"question": ""}, {"question": "x" * 301}, {"question": 5}, {"answers": ["a"]}, {"answers": ["a"] * 11},
+                      {"answers": ["a", " "]},
+                      {"answers": ["a", "b" * 56]}, {"answers": "ab"}, {"answers": ["a", 5]}, {"answers": {"a": 1, "b": 2}},
+                      {"answers": None},
+                      {"days": 0}, {"days": 33}, {"days": 1.5}, {"days": "1"}, {"days": True}, {"days": None}, {"multiple": 1},
+                      {"multiple": None}):
+            self.assertEqual((await self.press(guild, "poll", **good | wrong))[0], 400, wrong)
+        status, message, _ = await self.press(guild, "poll", **good | {"channel": str(guild.id + 14)})
+        self.assertEqual(status, 403)
+        self.assertIn("Create Polls", message)
+        self.assertEqual((await self.press(guild, "poll",
+                                           **good | {"days": 32, "answers": ["x" * 55] * 10, "question": "x" * 300}))[0], 200)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_page_changes_settings(self):
+        guild, other = await self.dashboard()
+        channel = guild.id + 11
+        status, message, state = await self.press(guild, "settings", afk_timeout=45, memory_channel=str(channel), awards=False)
+        self.assertEqual((status, state["settings"]),
+                         (200, {"afk_timeout": 45, "afk_channel": "Away", "memory_channel": str(channel), "awards": False}))
+        self.assertRegex(message, "45")
+        self.assertIn("#general", message)
+        self.assertNotIn("*", message)
+        self.assertNotIn("UTC", message)  # the page says it in the visitor's own time
+        self.assertEqual([settings.load(name) for name in ("afk_timeouts", "onthisday", "awards_off")],
+                         [{guild.id: 45}, {guild.id: channel}, {guild.id: 1}])
+        for wrong in ({}, {"volume": 5}, {"afk_timeout": 0}, {"afk_timeout": 1441}, {"afk_timeout": True}, {"afk_timeout": "5"},
+                      {"afk_timeout": 5.0},
+                      {"afk_timeout": None}, {"awards": 1}, {"awards": None}, {"awards": True, "afk_timeout": 0}):
+            self.assertEqual((await self.press(guild, "settings", **wrong))[0], 400, wrong)
+        self.assertEqual((await self.press(guild, "settings", memory_channel=str(guild.id + 14)))[0], 403)
+        status, message, state = await self.press(guild, "settings", memory_channel=None)
+        self.assertEqual(state["settings"], {"afk_timeout": 45, "afk_channel": "Away", "memory_channel": None, "awards": False})
+        self.assertEqual((await self.press(guild, "settings", awards=True))[2]["settings"]["awards"], True)
+        self.assertEqual([settings.load(name) for name in ("afk_timeouts", "onthisday", "awards_off")],
+                         [{guild.id: 45}, {}, {}])
+        with patch("pathlib.Path.write_text", side_effect=OSError("disk")):
+            self.assertIn("until the bot restarts", (await self.press(guild, "settings", awards=False))[1])
+
+    async def test_page_statistics(self):
+        guild, other = await self.dashboard()
+        now = int(self.now.timestamp()) // 3600
+        for server, person, hours_ago, messages, voice, afk in (
+                (guild, self.NIKOS, 0, 2, 30, 0), (guild, self.MARIA, 0, 1, 0, 5), (guild, self.NIKOS, 5 * 24, 0, 60, 0),
+                (guild, self.NIKOS, 20 * 24, 7, 0, 0),
+                (guild, self.NIKOS, 200 * 24, 1, 0, 0), (guild, 77, 1, 4, 0, 0), (other, self.STRANGER, 300 * 24, 9, 9, 9)):
+            with patch("time.time", return_value=(now - hours_ago) * 3600 + 5):
+                self.bot.get_cog("Stats").add(server.id, person, messages, voice, afk)
+        self.bot.get_cog("Guess").scores(guild.id)[self.MARIA] = 4
+        status, stats = await self.web(f"/api/servers/{guild.id}/stats?days=7")
+        self.assertEqual((status, stats["since"], stats["hours"]),
+                         (200, now - 200 * 24, [[now - 5 * 24, 0, 60], [now - 1, 4, 0], [now, 3, 30]]))
+        avatar = stats["members"][0].pop("avatar")
+        self.assertTrue(avatar.startswith("https://cdn.discordapp.com/"), avatar)
+        self.assertEqual(stats["members"][0], {"id": str(self.NIKOS), "name": "Νίκος", "joined": "2024-05-01T10:00:00+00:00",
+                                               "messages": 2, "voice": 90, "afk": 0, "last": now, "points": 0})
+        self.assertEqual([(m["name"], m["afk"], m["points"]) for m in stats["members"][1:]], [("maria", 5, 4)])
+        for days, messages in ((30, 9), (365, 10)):
+            stats = (await self.web(f"/api/servers/{guild.id}/stats?days={days}"))[1]
+            self.assertEqual(stats["members"][0]["messages"], messages)
+        self.assertEqual(await self.web(f"/api/servers/{guild.id}/members/{self.NIKOS}?days=30"),
+                         (200,
+                          {"hours": [[now - 20 * 24, 7, 0], [now - 5 * 24, 0, 60], [now, 2, 30]],
+                           "roles": ["Gamer", "Κιθάρα"]}))
+        for days in ("", "0", "8", "x", "07", "-7", "7.0"):
+            for path in ("stats", f"members/{self.NIKOS}"):
+                self.assertEqual((await self.web(f"/api/servers/{guild.id}/{path}?days={days}"))[0], 400, days)
+        empty = (await self.web(f"/api/servers/{self.page_server('new', self.MARIA).id}/stats?days=7"))[1]
+        self.assertEqual((empty["since"], empty["hours"], empty["members"][0]["last"], empty["members"][0]["voice"]),
+                         (None, [], None, 0))
+
+    @staticmethod
+    def no(status, code, text):
+        """The error that discord.py raises when Discord refuses"""
+        kind = discord.Forbidden if status == 403 else discord.HTTPException
+        return kind(NS(status=status, reason="no"), {"code": code, "message": text})
+
+    async def test_page_explains_what_went_wrong(self):
+        guild, other = await self.dashboard()
+        body = {"channel": str(guild.id + 11), "text": "hi", "everyone": False}
+        for error, status, text in ((self.no(403, 50013, "Missing Permissions"), 403, "Missing Permissions"),
+                                    (self.no(400, 50035, "Invalid Form Body"), 502, "Invalid Form Body"),
+                                    (discord.HTTPException(NS(status=502, reason="no"), "<html>cloud</html>"), 502, "problem"),
+                                    (RuntimeError("secret detail"), 500, "log")):
+            self.refusals["message"] = error
+            answer, message, _ = await self.press(guild, "message", **body)
+            self.assertEqual(answer, status)
+            self.assertIn(text, message)
+            self.assertNotRegex(message, "secret|html")
+        self.assertIn("secret detail", str(self.log))
+        guild.unavailable = True
+        self.assertEqual((await self.web(f"/api/servers/{guild.id}"))[0], 503)
+        self.bot._ready.clear()
+        self.assertEqual((await self.web("/api/servers"))[0], 503)
+        self.assertEqual((await self.web("/"))[0], 200)
+
+    async def test_page_does_not_wait_forever(self):
+        guild, other = await self.dashboard()
+        slow, wait = asyncio.Event(), concurrent.futures.Future.result
+
+        async def send_message(channel_id, *, params):
+            await slow.wait()
+
+        self.bot.http.send_message = send_message
+        with patch("concurrent.futures.Future.result", lambda future, seconds=None: wait(future, seconds and seconds / 600)):
+            status, message, _ = await self.press(guild, "message", channel=str(guild.id + 11), text="hi", everyone=False)
+        self.assertEqual(status, 504)
+        self.assertIn("still working on it", message)
+        with patch.object(self.bot._connection, "create_message"):
+            slow.set()
+            await asyncio.sleep(0.05)
+        self.assertIn("general", self.log[-1])  # it was not given up
 
     async def test_commands_are_never_slash_commands(self):
         self.assertEqual(self.bot.tree.get_commands(), [])

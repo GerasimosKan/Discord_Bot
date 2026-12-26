@@ -49,6 +49,7 @@ class Awards(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.posted = settings.load("awards_posted")  # guild id -> unix time of the last post
+        self.off = settings.load("awards_off")  # guild id -> 1 if nothing is posted there
         self.every_minute.start()
 
     def cog_unload(self):
@@ -71,11 +72,17 @@ class Awards(commands.Cog):
             except Exception as e:
                 print(f"Error in the weekly awards of {guild.name}: {e}")
 
+    @staticmethod
+    def in_voice(guild):
+        """Return the ids of the people in voice, and apart from them those in the AFK channel"""
+        found = {"voice": [], "afk": []}
+        for channel in (*guild.voice_channels, *guild.stage_channels):
+            found["afk" if channel == guild.afk_channel else "voice"] += [m.id for m in channel.members if not m.bot]
+        return found
+
     def count(self, guild):
         """Add one minute for everyone in voice and for the song they hear"""
-        now = {"voice": [], "afk": [], "songs": []}
-        for channel in (*guild.voice_channels, *guild.stage_channels):
-            now["afk" if channel == guild.afk_channel else "voice"] += [m.id for m in channel.members if not m.bot]
+        now = {**self.in_voice(guild), "songs": []}
         vc = guild.voice_client
         if vc and vc.is_playing() and not all(member.bot for member in vc.channel.members):
             song = self.bot.get_cog("Music").current.get(guild.id)
@@ -114,7 +121,7 @@ class Awards(commands.Cog):
         for name, _, _ in AWARDS:
             settings.save(f"{name}_{guild.id}", {})
         channel = guild.system_channel
-        if not won or not channel:
+        if not won or not channel or self.off.get(guild.id):
             return
         text = "🏆 **Weekly awards**\n" + "\n".join(line for *_, line in won)
         try:

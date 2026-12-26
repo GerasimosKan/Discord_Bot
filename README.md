@@ -12,7 +12,7 @@ Feel free to do both  :wink::upside_down_face:
 - Hand-made memes
 - New Help command
 - One `!play` command for radio, saved songs, attached sound files and YouTube
-- Everything the bot saves (songs, settings, points) is in `app/music`; mount a volume at `/app/app/music` to keep it after an update
+- Everything the bot saves (songs, settings, points, statistics) is in `app/music`; mount a volume at `/app/app/music` to keep it after an update
 - Music controls: queue, pause, loop and volume
 - Buttons under the current song, and a menu of radio stations and saved songs when you type `!play`
 - `!guess` plays the first 15 seconds of a saved song, and the first to type its name gets a point; `!top` shows the points
@@ -22,10 +22,10 @@ Feel free to do both  :wink::upside_down_face:
 - Weekly awards every Sunday evening: most time in voice, AFK king and top song; `!awards` shows who leads so far
 - Welcomes new members and gives theme roles
 - `!onthisday` shows something posted in the channel on this date in an earlier year; `!onthisday on` does it every day
+- Dashboard: a web page with a password, to plan events, see who is around, write as the bot and change its settings
 
 ## :bookmark_tabs: Roadmap
 - Play music from spotify
-- Web GUI Control (On works)
 - Auto responds with AI
 - Revoke deleted messages
 
@@ -44,6 +44,17 @@ docker build -f DOCKERFILE -t elas_app:latest . && docker run -d --env-file app/
 | --- | --- | --- |
 | `DISCORD_TOKEN` | yes | Your bot token from the Discord Developer Portal |
 | `DASHBOARD_PORT` | no | Port of the web page, 8080 if not set. Change `-p` to match |
+| `DASHBOARD_PASSWORD` | for the dashboard | Password of the web page, at least 12 characters. Nobody can log in without it |
+
+### Dashboard
+
+1. Set `DASHBOARD_PASSWORD` in the same place as `DISCORD_TOKEN`, with at least 12 characters, and restart the bot. A restart logs everyone out. With the Docker command above, `docker restart` keeps the old password: run `docker stop elas-app-container && docker rm elas-app-container` and then that command again. Nothing saved is lost, because it is in the volume.
+2. Give the bot's role the permissions **Create Events** and **Manage Events** in your server. Without them it cannot plan events.
+3. Open the page (`http://localhost:8080`, or the address of your server) and log in. On the internet, use it only behind HTTPS, or others can read the password on its way.
+
+Whoever knows the password manages every server the bot is in, so share it only with people you trust with all of them.
+
+For the statistics, the bot counts how many messages each member writes and how many minutes they spend in voice and in the AFK channel, per hour, and keeps the numbers for a year. It never keeps the text of a message or where it was written. It counts from the day this version runs.
 
 
 ## :desktop_computer: Built with

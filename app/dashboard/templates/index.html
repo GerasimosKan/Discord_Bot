@@ -3,10 +3,221 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
     <title>Dashboard - {{ bot_name }}</title>
+    <link rel="icon" href="/static/icon.svg">
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/app.js" defer></script>
 </head>
-<body>
-    <h1>Welcome to the Dashboard for {{ bot_name }}</h1>
-    <p>More content goes here...</p>
+<body data-in="{{ 'yes' if logged_in else 'no' }}">
+
+<main id="login" {% if logged_in %}hidden{% endif %}>
+    <img src="/static/icon.svg" alt="" width="56" height="56">
+    <h1>{{ bot_name }}</h1>
+    {% if password_set %}
+    <form id="login-form" method="post">
+        <input type="text" autocomplete="username" value="dashboard" hidden>
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" required autofocus>
+        <button class="main">Log in</button>
+        <p id="login-answer" class="problem" role="alert"></p>
+    </form>
+    {% else %}
+    <h2>Nobody can log in yet</h2>
+    <p>Choose a password of at least 12 characters and put it in the bot's environment variable <code>DASHBOARD_PASSWORD</code>. Then restart the bot and open this page again.</p>
+    {% endif %}
+    <noscript>This page needs JavaScript.</noscript>
+</main>
+
+<div id="app" hidden>
+    <header>
+        <p id="bot">{{ bot_name }}</p>
+        <nav aria-label="Parts of the dashboard">
+            <a href="#plan">Plan</a>
+            <a href="#members">Members</a>
+            <a href="#post">Post</a>
+            <a href="#settings">Settings</a>
+        </nav>
+        <p id="server-name"></p>
+        <select id="server" aria-label="Server"></select>
+        <button id="logout">Log out</button>
+    </header>
+    <p id="lost" class="problem" role="status"></p>
+
+    <main id="views" hidden>
+        <section id="plan-view">
+            <div>
+                <h1 id="best"></h1>
+                <p id="scale"></p>
+                <p id="no-events" class="locked" hidden>The bot may not make events here. Give its role the permissions “Create Events” and “Manage Events” in Discord's server settings.</p>
+                <div id="week">
+                    <table>
+                        <caption class="unseen">The coming seven days and how many people are usually in voice. Move with the arrow keys, press a time to plan an event.</caption>
+                        <thead><tr id="days"><td></td>{% for day in range(7) %}<th scope="col"></th>{% endfor %}</tr></thead>
+                        <tbody id="hours">
+                            {% for hour in range(6, 30) %}
+                            <tr>
+                                <th scope="row">{{ '%02d' % (hour % 24) }}</th>
+                                {% for day in range(7) %}<td><button class="slot tip-on" tabindex="{{ 0 if hour == 20 and day == 0 else -1 }}"></button></td>{% endfor %}
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                    <div id="slips"></div>
+                </div>
+                <p id="zone" class="soft"></p>
+            </div>
+            <div>
+                <h2>In voice now</h2>
+                <div id="voice"></div>
+                <div class="heading">
+                    <h2>Events</h2>
+                    <button id="new-event" class="main">New event</button>
+                </div>
+                <ul id="events"></ul>
+            </div>
+        </section>
+
+        <section id="members-view">
+            <h1 id="active"></h1>
+            <p id="counting" class="soft"></p>
+            <fieldset id="range">
+                <legend class="unseen">Show the last</legend>
+                <label><input type="radio" name="days" value="7"> 7 days</label>
+                <label><input type="radio" name="days" value="30" checked> 30 days</label>
+                <label><input type="radio" name="days" value="365"> A year</label>
+            </fieldset>
+            <div id="charts"></div>
+            <div id="find">
+                <label for="search">Search by name</label>
+                <input id="search" type="search" autocomplete="off">
+                <label><input id="away" type="checkbox"> <span id="away-text">Not active for 30 days</span></label>
+                <p id="found" class="soft" role="status"></p>
+            </div>
+            <div class="scroll">
+                <table id="people">
+                    <thead>
+                        <tr>
+                            <th data-sort="name"><button>Name</button></th>
+                            <th data-sort="messages"><button>Messages</button></th>
+                            <th data-sort="voice"><button>In voice</button></th>
+                            <th data-sort="afk"><button>AFK</button></th>
+                            <th data-sort="last"><button>Last active</button></th>
+                            <th data-sort="joined"><button>Joined</button></th>
+                            <th data-sort="points"><button>!guess points</button></th>
+                        </tr>
+                    </thead>
+                    <tbody id="rows"></tbody>
+                </table>
+            </div>
+        </section>
+
+        <section id="post-view">
+            <form id="message">
+                <h1>Write as {{ bot_name }}</h1>
+                <label for="message-channel">Channel</label>
+                <select id="message-channel" class="text-channels" required></select>
+                <label for="text">Message</label>
+                <textarea id="text" rows="7" maxlength="2000" required></textarea>
+                <p class="soft">At most 2,000 characters.</p>
+                <label><input id="everyone" type="checkbox"> Ping everyone in the server</label>
+                <p id="no-everyone" class="locked" hidden>The bot may not ping everyone. Give its role the permission “Mention @everyone, @here and All Roles”.</p>
+                <button class="main">Send message</button>
+            </form>
+            <form id="poll">
+                <h1>Ask in a poll</h1>
+                <p id="no-polls" class="locked" hidden>The bot may not start polls here. Give its role the permission “Create Polls” in Discord's server settings.</p>
+                <fieldset id="poll-fields">
+                    <label for="poll-channel">Channel</label>
+                    <select id="poll-channel" class="text-channels" required></select>
+                    <label for="question">Question</label>
+                    <input id="question" maxlength="300" placeholder="Which day suits you?" required>
+                    <p id="answers-label">Answers</p>
+                    <div id="answers" role="group" aria-labelledby="answers-label">
+                        <input aria-label="Answer 1" maxlength="55" placeholder="Friday evening" required>
+                        <input aria-label="Answer 2" maxlength="55" placeholder="Saturday evening" required>
+                        {% for number in range(3, 11) %}
+                        <input aria-label="Answer {{ number }}" maxlength="55" hidden>
+                        {% endfor %}
+                    </div>
+                    <button id="more" type="button">Add an answer</button>
+                    <label><input id="multiple" type="checkbox"> People may choose several answers</label>
+                    <label for="poll-days">Days until it closes</label>
+                    <input id="poll-days" type="number" min="1" max="32" value="3" required>
+                    <button class="main">Start poll</button>
+                </fieldset>
+            </form>
+            <p id="no-channels" class="locked" hidden>The bot cannot write in any text channel here. Give its role the permissions “View Channels” and “Send Messages”.</p>
+        </section>
+
+        <section id="settings-view">
+            <form id="settings">
+                <h1>Settings</h1>
+                <label for="afk">Minutes until someone who is muted moves to the AFK channel</label>
+                <input id="afk" type="number" min="1" max="1440" required>
+                <p id="afk-help" class="soft"></p>
+                <label for="memory">Post a memory every day in</label>
+                <select id="memory"></select>
+                <p id="memory-help" class="soft"></p>
+                <label><input id="awards" type="checkbox"> Post the weekly awards on Sunday</label>
+                <p class="soft">When this is off, the bot still counts and <code>!awards</code> still works.</p>
+                <button id="save" class="main">Save changes</button>
+            </form>
+        </section>
+    </main>
+    <p id="answer" role="status"></p>
+</div>
+
+<dialog id="event" aria-labelledby="event-title">
+    <form id="event-form">
+        <h2 id="event-title"></h2>
+        <label for="name">Name</label>
+        <input id="name" maxlength="100" autocomplete="off" required>
+        <div class="pair">
+            <div><label for="start">Starts</label><input id="start" type="datetime-local" required></div>
+            <div><label for="end">Ends</label><input id="end" type="datetime-local"></div>
+        </div>
+        <p id="usual" class="soft" role="status"></p>
+        <label for="where">Where</label>
+        <select id="where"></select>
+        <div id="place-field">
+            <label for="place">Place</label>
+            <input id="place" maxlength="100" autocomplete="off">
+        </div>
+        <label for="description">Description <span class="soft">(may stay empty)</span></label>
+        <textarea id="description" rows="3" maxlength="1000"></textarea>
+        <div id="announce-field">
+            <label for="announce">Announce it in</label>
+            <select id="announce"></select>
+        </div>
+        <label><input id="remind" type="checkbox"> Remind those who are interested, one hour before</label>
+        <p id="remind-help" class="soft"></p>
+        <p id="event-answer" class="problem" role="alert"></p>
+        <div class="buttons">
+            <button id="event-save" class="main"></button>
+            <button type="button" class="close">Close</button>
+        </div>
+    </form>
+</dialog>
+
+<dialog id="person" aria-labelledby="person-name">
+    <div class="heading">
+        <h2 id="person-name"></h2>
+        <button class="close">Close</button>
+    </div>
+    <dl id="facts"></dl>
+    <div id="person-charts"></div>
+</dialog>
+
+<dialog id="sure" aria-labelledby="sure-title">
+    <h2 id="sure-title"></h2>
+    <p id="sure-text"></p>
+    <div class="buttons">
+        <button id="sure-yes" class="danger"></button>
+        <button class="close" autofocus>Go back</button>
+    </div>
+</dialog>
+
+<div id="tip" popover="manual" aria-hidden="true"></div>
 </body>
 </html>
