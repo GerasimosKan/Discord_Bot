@@ -167,8 +167,8 @@ class Music(commands.Cog):
     async def save_song(self, ctx, attachment, name):
         """Keep an attached file for later. Returns the saved song, or None if it was not kept."""
         extension = pathlib.Path(attachment.filename).suffix.lower()
-        # Macs send accents as separate characters, which the filter below would drop
-        name = unicodedata.normalize("NFC", name)
+        # Macs send accents as separate characters, which the filter below would drop, like a long dash
+        name = re.sub("[–—]", "-", unicodedata.normalize("NFC", name))
         # The name becomes a file name, so keep only harmless characters
         name = " ".join(re.sub(r"[^\w\s\-&'(),.]", " ", name.replace("_", " ")).split())[:60].strip(" .")
         if not self.words(name) or not re.fullmatch(r"\.[a-z0-9]{1,5}", extension):
@@ -286,7 +286,7 @@ class Music(commands.Cog):
                 "before_options": ("-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
                                    if song["url"].startswith("http") else "")
                                   + (FILE_OPTIONS if song.get("file") else ""),
-                "options": "-vn"
+                "options": "-vn" + (f" -t {song['clip']}" if "clip" in song else "")
             }
             try:
                 source = discord.PCMVolumeTransformer(

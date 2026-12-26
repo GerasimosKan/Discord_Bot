@@ -12,9 +12,10 @@ Feel free to do both  :wink::upside_down_face:
 - Hand-made memes
 - New Help command
 - One `!play` command for radio, saved songs, attached sound files and YouTube
-- Attached sound files, the volume and the AFK timeout are saved in `app/music`; mount a volume at `/app/app/music` to keep them after an update
+- Everything the bot saves (songs, settings, points) is in `app/music`; mount a volume at `/app/app/music` to keep it after an update
 - Music controls: queue, pause, loop and volume
 - Buttons under the current song, and a menu of radio stations and saved songs when you type `!play`
+- `!guess` plays the first 15 seconds of a saved song, and the first to type its name gets a point; `!top` shows the points
 - Leaves the voice channel after 5 minutes without people in it
 - Moves members who are muted for 3 minutes to the server's AFK channel; `!set_afk_timeout` changes the time
 - Welcomes new members and gives theme roles

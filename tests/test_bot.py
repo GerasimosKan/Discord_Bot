@@ -49,7 +49,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.bot.get_cog("OnThisDay").daily.cancel()
 
     async def test_all_cogs_load(self):
-        self.assertEqual(len(self.bot.cogs), 9)
+        self.assertEqual(len(self.bot.cogs), 10)
 
     async def test_revoke_needs_manage_messages(self):
         ctx = MagicMock(permissions=discord.Permissions.none())
@@ -558,9 +558,9 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def test_mac_accents_and_full_names_are_found(self):
         cog, ctx, vc = self.music()
         await self.attach(cog, ctx, "x.mp3", title=unicodedata.normalize("NFD", "Μπαλάντα"))
-        for name in ("Boom", "Boom Boom"):
+        for name in ("Boom", "Boom Boom", "Αργυρός – Άνοιξη"):
             await self.attach(cog, ctx, "x.mp3", query=name)
-        for query, title in (("Μπαλάντα", "Μπαλάντα"), ("boom", "Boom"), ("boom boom", "Boom Boom")):
+        for query, title in (("Μπαλάντα", "Μπαλάντα"), ("άνοιξη", "Αργυρός - Άνοιξη"), ("boom", "Boom"), ("boom boom", "Boom Boom")):
             self.assertEqual(cog.find_saved(ctx.guild.id, query)["title"], title)
 
     async def test_songs_saved_together_respect_the_limit(self):
@@ -1218,6 +1218,217 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         cooldown = self.bot.get_command("onthisday")._buckets
         self.assertEqual((cooldown._cooldown.rate, cooldown._cooldown.per, cooldown._type),
                          (1, 30, commands.BucketType.channel))
+
+    def guessing(self, *names):
+        """Music and Guess cogs with saved songs, and a bot whose wait_for really waits"""
+        cog, ctx, vc = self.music()
+        self.bot.loop, self.bot.on_message = asyncio.get_running_loop(), AsyncMock()
+        patcher = patch("cogs.Guess.ANSWER_SECONDS", 0.5)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        folder = pathlib.Path(sys.modules["cogs.Music"].MUSIC_DIR, str(ctx.guild.id))
+        folder.mkdir()
+        for name in names or ("Nothing Else Matters", "Η Μπαλάντα (Live)", "Thriller"):
+            (folder / f"{name}.mp3").write_bytes(b"")
+        return cog, ctx, vc
+
+    async def start_guess(self, ctx):
+        """Type !guess, and return it while people can answer"""
+        round_ = asyncio.create_task(self.run_command(self.bot.get_cog("Guess"), ctx, "guess"))
+        await asyncio.sleep(0.01)
+        return round_
+
+    def say(self, ctx, text, user=7, bot=False, channel=None):
+        author = NS(id=user, bot=bot, mention=f"<@{user}>")
+        self.bot.dispatch("message", NS(content=text, author=author, channel=channel or ctx.channel))
+
+    async def assert_no_round(self, ctx):
+        await asyncio.sleep(0)
+        self.assertTrue(all(answer.done() for answer, _ in self.bot._listeners.get("message", [])))
+        self.assertFalse(self.bot.get_cog("Guess").playing)
+
+    async def test_first_right_guess_wins(self):
+        cog, ctx, vc = self.guessing()
+        for points in (1, 2):
+            round_ = await self.start_guess(ctx)
+            title = pathlib.Path(vc.played[-1].url).stem
+            self.assertIn("Type its name in ", ctx.send.call_args.args[0])
+            for name in ("nowplaying", "queue"):
+                self.assertNotIn(title, await self.run_command(cog, ctx, name))
+            self.say(ctx, "is it Bohemian Rhapsody?", user=1)
+            self.say(ctx, title, user=2, bot=True)
+            self.say(ctx, title, user=3, channel="another")
+            await asyncio.sleep(0.01)
+            self.assertFalse(round_.done())
+            self.say(ctx, title.upper())
+            self.say(ctx, title, user=4)
+            text = await round_
+            self.assertTrue(all(part in text for part in ("<@7>", title, f"**{points}**")), text)
+            self.assertFalse(ctx.send.call_args.kwargs["allowed_mentions"].users)
+            self.assertFalse(vc.is_playing())
+            await self.assert_no_round(ctx)
+        self.assertEqual(settings.load(f"scores_{ctx.guild.id}"), {7: 2})
+
+    async def test_what_counts_as_a_right_guess(self):
+        cog = self.bot.get_cog("Guess")
+        for text, title, right in (
+                ("nothing else matters", "Nothing Else Matters", True), ("nothing else", "Nothing Else Matters", True),
+                ("nothing", "Nothing Else Matters", False), ("nothing nothing", "Nothing Else Matters", False),
+                ("nothng else maters", "Nothing Else Matters", True), ("Μπαλαντα", "Η Μπαλάντα (Live)", True),
+                ("live", "Η Μπαλάντα (Live)", False), ("Η Μπαλάντα (Live)", "Η Μπαλάντα (Live)", True), ("intro", "(Intro)", True),
+                ("to", "(Intro to Everything)", False), ("thriller 2008", "Thriller(Live)2008", True),
+                ("thriller", "Michael Jackson - Thriller", True), ("thriller", "Thriller - Michael Jackson", True),
+                ("το κόκκινο φουστάνι", "Νατάσσα Θεοδωρίδου - Το Κόκκινο Φουστάνι (Official Music Vid", True),
+                ("im yours", "I'm Yours", True), ("its my life", "Bon Jovi - It's My Life", True),
+                ("acdc thunderstruck", "AC DC - Thunderstruck", True), ("rock and roll", "Rock & Roll", True),
+                ("εγώ και εσύ", "Εγώ & Εσύ", True), ("and", "Rock & Roll", False), ("η", "Η Μπαλάντα", False),
+                ("the", "The Wall", False), ("wall", "The Wall", True), ("one", "Metallica - One", True),
+                ("despacito", "Luis Fonsi - Despacito ft. Daddy Yankee", True), ("titanium", "David Guetta ft. Sia - Titanium", True),
+                ("official video", "Κωνσταντίνος Αργυρός - Ξημερώματα - Official Music Video", False),
+                ("thriller nothing else matters", "Thriller", False), ("", "Thriller", False), ("👍", "!!!", False)):
+            self.assertEqual(bool(cog.is_right(text, title)), right, (text, title))
+
+    async def test_guess_plays_fifteen_seconds(self):
+        cog, ctx, vc = self.guessing()
+        with patch("discord.FFmpegPCMAudio", side_effect=self.ffmpeg) as ffmpeg:
+            round_ = await self.start_guess(ctx)
+            self.say(ctx, pathlib.Path(vc.played[0].url).stem)
+            await round_
+            cog.queues[ctx.guild.id] = [{"url": "song", "title": "song"}]
+            await cog.play_next(ctx)
+        self.assertEqual([call.kwargs["options"] for call in ffmpeg.call_args_list], ["-vn -t 15", "-vn"])
+        self.assertIn("-format_whitelist", ffmpeg.call_args_list[0].kwargs["before_options"])
+
+    async def test_nobody_guesses_in_time(self):
+        cog, ctx, vc = self.guessing()
+        with patch("cogs.Guess.ANSWER_SECONDS", 0.05):
+            round_ = await self.start_guess(ctx)
+            cog.get_queue(ctx.guild.id).append({"url": "song", "title": "song"})
+            await round_
+        title = pathlib.Path(vc.played[0].url).stem
+        self.assertEqual(sum(title in call.args[0] for call in ctx.send.call_args_list), 1)
+        self.assertEqual([s.url for s in vc.played[1:]], ["song"])
+        self.assertEqual(settings.load(f"scores_{ctx.guild.id}"), {})
+        await self.assert_no_round(ctx)
+
+    async def test_guess_leaves_the_next_song_alone(self):
+        cog, ctx, vc = self.guessing()
+        round_ = await self.start_guess(ctx)
+        cog.get_queue(ctx.guild.id).append({"url": "song", "title": "song"})
+        vc.stop()  # the clip is over before anybody knows it
+        await cog.play_next(ctx)
+        self.say(ctx, pathlib.Path(vc.played[0].url).stem)
+        self.assertIn("<@7>", await round_)
+        self.assertEqual(vc.played[-1].url, "song")
+        self.assertTrue(vc.is_playing())
+        self.assertEqual(len(vc.played), 2)
+
+    async def test_guess_counts_while_discord_slows_the_bot_down(self):
+        for clip_ends in (False, True):
+            cog, ctx, vc = self.guessing()
+            sent = asyncio.Event()
+
+            async def slow_send(*args, **kwargs):
+                await sent.wait()
+                return NS(id=1)
+
+            ctx.send.side_effect = slow_send
+            round_ = await self.start_guess(ctx)
+            self.say(ctx, pathlib.Path(vc.played[0].url).stem)
+            if clip_ends:
+                vc.stop()
+                await cog.play_next(ctx)
+            sent.set()
+            self.assertIn("<@7>", await round_)
+
+    async def test_guess_needs_three_songs(self):
+        cog, ctx, vc = self.guessing("one", "two")
+        self.assertIn("`!play`", await (await self.start_guess(ctx)))
+        self.assertEqual(vc.played, [])
+        await self.assert_no_round(ctx)
+
+    async def test_guess_does_not_interrupt(self):
+        cog, ctx, vc = self.guessing()
+        round_ = await self.start_guess(ctx)
+        self.assertIn("already", await (await self.start_guess(ctx)))
+        self.say(ctx, pathlib.Path(vc.played[0].url).stem)
+        await round_
+        cog.queues[ctx.guild.id] = [{"url": "a", "title": "a"}, {"url": "b", "title": "b"}]
+        await cog.play_next(ctx)
+        self.assertIn("music", await (await self.start_guess(ctx)))
+        await self.run_command(cog, ctx, "pause")
+        self.assertIn("music", await (await self.start_guess(ctx)))
+        self.assertEqual([s.url for s in vc.played[1:]], ["a"])
+        self.assertEqual([s["url"] for s in cog.queues[ctx.guild.id]], ["b"])
+        await self.assert_no_round(ctx)
+
+    async def test_guess_starts_what_was_queued_while_connecting(self):
+        cog, ctx, vc = self.guessing()
+        ctx.voice_client = None
+
+        async def connect():
+            ctx.voice_client = vc
+            cog.get_queue(ctx.guild.id).append({"url": "song", "title": "song"})
+
+        ctx.author.voice.channel.connect = connect
+        await (await self.start_guess(ctx))
+        self.assertIn("music", ctx.send.call_args_list[0].args[0])
+        self.assertEqual([s.url for s in vc.played], ["song"])
+        await self.assert_no_round(ctx)
+
+    async def test_guess_that_cannot_start(self):
+        cog, ctx, vc = self.guessing()
+        vc.is_connected.return_value = False
+        cog.connecting.add(ctx.guild.id)
+        self.assertIn("couldn't start", await (await self.start_guess(ctx)))
+        self.assertEqual(cog.queues[ctx.guild.id], [])
+        await self.assert_no_round(ctx)
+        ctx.author.voice = None
+        self.assertIn("voice channel", await (await self.start_guess(ctx)))
+        await self.assert_no_round(ctx)
+
+    async def test_bot_is_kicked_during_a_guess(self):
+        cog, ctx, vc = self.guessing()
+        round_ = await self.start_guess(ctx)
+        vc.stop()
+        ctx.voice_client = None
+        self.say(ctx, pathlib.Path(vc.played[0].url).stem)
+        self.assertIn("<@7>", await round_)
+
+    async def test_guess_never_plays_a_song_twice_in_a_row(self):
+        cog, ctx, vc = self.guessing()
+        for _ in range(20):
+            round_ = await self.start_guess(ctx)
+            self.say(ctx, pathlib.Path(vc.played[-1].url).stem)
+            await round_
+        songs = [s.url for s in vc.played]
+        self.assertEqual(len(songs), 20)
+        self.assertTrue(all(a != b for a, b in zip(songs, songs[1:])))
+
+    async def test_point_counts_until_the_restart_when_it_is_not_saved(self):
+        cog, ctx, vc = self.guessing()
+        with patch("pathlib.Path.write_text", side_effect=OSError("disk")):
+            round_ = await self.start_guess(ctx)
+            self.say(ctx, pathlib.Path(vc.played[0].url).stem)
+            self.assertIn("until the bot restarts", await round_)
+        self.assertIn("<@7>", await self.run_command(self.bot.get_cog("Guess"), ctx, "top"))
+
+    async def test_top(self):
+        ctx = MagicMock(send=AsyncMock(), guild=NS(id=1, get_member=lambda user: user != 5))
+        cog = self.bot.get_cog("Guess")
+        self.assertIn("!guess", await self.run_command(cog, ctx, "top"))
+        settings.save("scores_1", {user: user * 10 for user in range(1, 14)})
+        await self.restart()
+        lines = (await self.run_command(self.bot.get_cog("Guess"), ctx, "top")).splitlines()[1:]
+        self.assertEqual([line.split()[1] for line in lines], [f"<@{user}>" for user in (13, 12, 11, 10, 9, 8, 7, 6, 4, 3)])
+        self.assertIn("130", lines[0])
+        self.assertFalse(ctx.send.call_args.kwargs["allowed_mentions"].users)
+
+    async def test_guess_only_works_in_a_server(self):
+        for name in ("guess", "top"):
+            with self.assertRaises(commands.NoPrivateMessage):
+                for check in self.bot.get_command(name).checks:
+                    check(MagicMock(guild=None))
 
     async def test_commands_are_never_slash_commands(self):
         self.assertEqual(self.bot.tree.get_commands(), [])
