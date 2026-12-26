@@ -88,6 +88,7 @@ class Dashboard(commands.Cog):
         self.password = os.getenv("DASHBOARD_PASSWORD", "")
         self.wrong = []  # (time, address) of each wrong password
         self.login_lock = threading.Lock()
+        self.logins = set()  # one random text for each login, so that logging out ends copies of its cookie too
         self.fetched = {}  # guild id -> [time, scheduled events or None if Discord did not answer]
         # Internet scanners would flood the log with one line per request
         logging.getLogger("werkzeug").setLevel(logging.WARNING)
@@ -115,7 +116,7 @@ class Dashboard(commands.Cog):
     def add_checks(self, app):
         @app.before_request
         def check():
-            if "user" not in session and request.endpoint not in (None, "home", "login", "logout", "static"):
+            if session.get("login") not in self.logins and request.endpoint not in (None, "home", "login", "logout", "static"):
                 abort(401, "Log in again.")
             # Other sites cannot send JSON without asking first, so they cannot use somebody's login
             try:
@@ -149,7 +150,7 @@ class Dashboard(commands.Cog):
         def home():
             # The page is up before the bot has logged in
             bot_name = self.bot.user.name if self.bot.user else "Discord Bot"
-            return render_template('index.html', bot_name=bot_name, logged_in="user" in session,
+            return render_template('index.html', bot_name=bot_name, logged_in=session.get("login") in self.logins,
                                    password_set=len(self.password) >= PASSWORD_LENGTH)
 
         @app.post("/login")
@@ -157,12 +158,15 @@ class Dashboard(commands.Cog):
             # The proxy adds the address at the end. A quotation mark from the visitor makes ProxyFix miss it.
             address = (request.headers.get("X-Forwarded-For") or str(request.remote_addr)).rpartition(",")[2].strip()
             self.check_password(request.get_json().get("password"), address[:45])
-            session["user"] = True
+            self.logins.discard(session.get("login"))  # an earlier login in this browser
+            session["login"] = secrets.token_urlsafe()
+            self.logins.add(session["login"])
             session.permanent = True  # for the days set above, not until the browser closes
             return {}
 
         @app.post("/logout")
         def logout():
+            self.logins.discard(session.get("login"))
             session.clear()
             return {}
 

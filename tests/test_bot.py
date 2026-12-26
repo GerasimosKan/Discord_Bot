@@ -2409,6 +2409,20 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.web("/api/servers"))[0], status)
                 self.assertNotIn("Set-Cookie", self.headers)
 
+    async def test_page_log_out_or_a_new_login_ends_a_copied_cookie_too(self):
+        await self.dashboard()
+        copied, other_login = self.new_browser(), self.new_browser()
+        await self.web("/login", {"password": self.PASSWORD}, other_login)
+        for path, body in (("/logout", {}), ("/login", {"password": self.PASSWORD})):
+            copied.set_cookie("session", self.browser.get_cookie("session").value)
+            self.assertEqual((await self.web("/api/servers", browser=copied))[0], 200)
+            self.assertEqual(await self.web(path, body), (200, {}))
+            self.assertEqual((await self.web("/api/servers", browser=copied))[0], 401)
+            self.assertIn('data-in="no"', (await asyncio.to_thread(copied.get, "/")).text)
+            await self.web("/login", {"password": self.PASSWORD})
+        self.assertEqual((await self.web("/api/servers", browser=other_login))[0], 200)
+        self.assertEqual((await self.web("/logout", {}, copied))[0], 200)  # twice is no error
+
     async def test_page_takes_only_json(self):
         await self.dashboard()
         password = {"password": self.PASSWORD}
