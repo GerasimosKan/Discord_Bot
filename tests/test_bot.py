@@ -2564,6 +2564,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             for send, pinged in ((ctx.send, False), (guild.system_channel.send, [1])):
                 self.assertIn("1 message", send.call_args.args[0])
                 self.assertIsNone(send.call_args.kwargs.get("file"))
+                self.assertEqual(bool(send.call_args.kwargs["view"]), bool(pinged))  # the button stays
                 users = send.call_args.kwargs["allowed_mentions"].users
                 self.assertEqual(users and [person.id for person in users], pinged)
         self.assertEqual(len(threads), 2)
@@ -2601,6 +2602,189 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({picture.getpixel((x, y)) for y in range(460, height)}, {ground})
             self.assertEqual(picture.getpixel((110, 60)) == (255, 0, 0), bool(face))
             self.assertEqual(picture.getpixel((50, 42)), ground)  # round
+
+    def chat_channel(self, guild, number, name, *writers):
+        """A channel of the server where the bot (0) and these people may write"""
+        may = discord.Permissions(send_messages=True)
+        channel = MagicMock(id=number, guild=guild, mention=f"<#{number}>", send=AsyncMock())
+        channel.name = name
+        channel.permissions_for = lambda member: may if member is guild.me or member.id in writers else discord.Permissions.none()
+        self.channels = {**getattr(self, "channels", {}), number: channel}
+        return channel
+
+    def private_server(self, *people, writers=(1, 2, 3), **options):
+        """A server with a #general, where people can get private messages"""
+        guild = self.wrapped_server(*people, **options)
+        guild.system_channel, guild.text_channels = self.chat_channel(guild, 77, "general", *writers), []
+        for person in people:
+            member = guild.get_member(person)
+            member.guild, member.send = guild, AsyncMock()
+        return guild
+
+    async def press_button(self, post, day, person, channel=None):
+        """Click the button under a post of the given day the way discord.py passes it on. In a private message there is
+        no server. Returns the interaction."""
+        view, sent = post.kwargs["view"], discord.utils.time_snowflake(datetime.fromisoformat(f"{day}+00:00"))
+        message = discord.Message(state=self.bot._connection, channel=channel or MagicMock(guild=None), data={
+            "id": sent, "author": self.user_data(9), "content": post.args[0], "components": view.to_components(),
+            "attachments": [], "embeds": [], "edited_timestamp": None, "type": 0, "pinned": False, "mention_everyone": False,
+            "tts": False, "mentions": [], "mention_roles": [], "flags": 0})
+        custom_id = view.children[0].custom_id
+        click = MagicMock(guild=channel and channel.guild, user=person, client=self.bot, message=message, channel=channel,
+                          data={"custom_id": custom_id}, response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock())
+        self.bot.get_channel, before = self.channels.get, asyncio.all_tasks()
+        with self.assertNoLogs("discord.ui"):  # discord.py only logs errors in a click
+            self.bot._connection._view_store.dispatch_view(2, custom_id, click)
+            clicks = asyncio.all_tasks() - before
+            self.assertEqual(len(clicks), 1)
+            await asyncio.gather(*clicks)
+        return click
+
+    def told(self, click):
+        """What only the person who clicked sees"""
+        (said,) = click.followup.send.await_args_list + click.response.send_message.await_args_list
+        self.assertTrue(said.kwargs["ephemeral"])
+        return said.args[0]
+
+    async def test_button_sends_your_wrapped_as_a_private_message(self):
+        guild = self.private_server(1, 2, counts=[("2026-12-27 12:00", 1, 5, 5, 0), ("2026-12-27 12:00", 2, 3, 0, 0)])
+        general, member = guild.system_channel, guild.get_member(2)
+        await self.wrapped_check("2026-12-31 18:00", guild)
+        post, = general.send.await_args_list
+        self.assertIsNone(post.kwargs["view"].timeout)
+        await self.restart()
+        with self.time_is("2027-02-05 12:00"):  # the post is about 2026, also when somebody clicks later
+            click = await self.press_button(post, "2026-12-31 18:00", member, general)
+            again = await self.press_button(post, "2026-12-31 18:00", member, general)
+        click.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)  # drawing takes longer than a click may
+        self.assertIn("Sent", self.told(click))
+        self.assertIn("⏳", self.told(again))
+        member.send.assert_awaited_once()
+        text, options = member.send.call_args.args[0], member.send.call_args.kwargs
+        self.assertIn("**Wrapped 2026** of <@2>\n💬 3 messages, 2nd of 2\n", text)
+        self.assertIn("forward this message", text)
+        self.assertEqual(Image.open(options["file"].fp).size, (1100, 700))
+        self.assertEqual(options["view"].children[0].item.label, "Share in #general")
+        self.assertEqual(options["view"].children[0].custom_id, "wrapped:share:77:2026")
+        guild.get_member(1).send.assert_not_awaited()  # nobody gets a message without asking
+        general.send.assert_awaited_once()
+        self.assertIn("Sent", self.told(await self.press_button(post, "2026-12-31 18:00", guild.get_member(1), general)))
+        cooldown = self.bot.get_cog("Wrapped").clicks._cooldown
+        self.assertEqual((cooldown.rate, cooldown.per), (1, 15))
+
+    async def test_wrapped_dm_command(self):
+        guild = self.private_server(1, 2, counts=[("2026-12-27 12:00", 1, 5, 5, 0)])
+        for person, answer in ((1, "Sent"), (2, "📭 Nothing counted for <@2> in 2026.")):
+            ctx = MagicMock(send=AsyncMock(), guild=guild, author=guild.get_member(person), channel=guild.system_channel)
+            with self.time_is("2026-12-31 20:00"):
+                self.assertIn(answer, await self.run_command(self.bot.get_cog("Wrapped"), ctx, "wrapped", "dm"))
+            self.assertIs(ctx.send.call_args.kwargs["allowed_mentions"].users, False)
+            self.assertEqual(ctx.author.send.await_count, person == 1)
+        param = self.bot.get_command("wrapped").params["who"]
+        self.assertEqual(await commands.run_converters(MagicMock(), param.converter, "dm", param), "dm")
+
+    async def test_only_the_wrapped_of_a_server_has_the_button(self):
+        guild = self.private_server(1, counts=[("2026-12-27 12:00", 1, 5, 5, 0)])
+        for who, button in (("server", "wrapped:mine"), (None, None)):
+            ctx = MagicMock(send=AsyncMock(), guild=guild, author=guild.get_member(1))
+            with self.time_is("2026-12-31 20:00"):
+                await self.run_command(self.bot.get_cog("Wrapped"), ctx, "wrapped", who)
+            view = ctx.send.call_args.kwargs["view"]
+            self.assertEqual(view and view.children[0].custom_id, button)
+
+    async def test_somebody_who_takes_no_private_messages(self):
+        guild = self.private_server(1, counts=[("2026-12-27 12:00", 1, 5, 5, 0)])
+        member, ctx = guild.get_member(1), MagicMock(send=AsyncMock(), guild=guild, channel=guild.system_channel)
+        ctx.author, member.send.side_effect = member, discord.Forbidden(MagicMock(status=403), "Cannot send messages to this user")
+        with self.time_is("2026-12-31 20:00"):
+            await self.run_command(self.bot.get_cog("Wrapped"), ctx, "wrapped", "server")
+            answer = self.told(await self.press_button(ctx.send.call_args, "2026-12-31 20:00", member, guild.system_channel))
+            self.assertIn("Privacy Settings", answer)
+            self.assertEqual(await self.run_command(self.bot.get_cog("Wrapped"), ctx, "wrapped", "dm"), answer)
+            for problem in (discord.HTTPException(MagicMock(status=503), ""), OSError("no connection")):
+                member.send.side_effect = problem
+                answer = await self.run_command(self.bot.get_cog("Wrapped"), ctx, "wrapped", "dm")
+                self.assertIn("❌", answer)
+                self.assertNotIn("Privacy", answer)
+
+    async def private_wrapped(self, guild, here=None):
+        """Person 1 gets their year as a private message"""
+        cog, member = self.bot.get_cog("Wrapped"), guild.get_member(1)
+        ctx = MagicMock(send=AsyncMock(), guild=guild, author=member, channel=here or guild.system_channel)
+        with self.time_is("2026-12-31 20:00"):
+            await self.run_command(cog, ctx, "wrapped", "dm")
+        return member.send.call_args
+
+    async def test_share_a_private_wrapped(self):
+        guild = self.private_server(1, 2, counts=[("2026-12-27 12:00", 1, 5, 5, 0), ("2027-02-01 12:00", 1, 9, 9, 0)])
+        post, general = await self.private_wrapped(guild), guild.system_channel
+        general.send.assert_not_awaited()  # only when they want to
+        await self.restart()
+        with self.time_is("2027-02-05 12:00"):
+            clicks = [await self.press_button(post, "2026-12-31 20:00", guild.get_member(1)) for _ in range(2)]
+        general.send.assert_awaited_once()  # two quick clicks, one post
+        text, options = general.send.call_args.args[0], general.send.call_args.kwargs
+        self.assertIn("**Wrapped 2026** of <@1>\n💬 5 messages", text)
+        self.assertNotIn("forward", text)
+        self.assertIsNone(options["view"])
+        self.assertEqual(options["allowed_mentions"].to_dict()["parse"], [])
+        self.assertIs(options["allowed_mentions"].users, False)
+        self.assertEqual(Image.open(options["file"].fp).size, (1100, 700))
+        clicks[0].response.defer.assert_awaited_once_with()
+        clicks[0].edit_original_response.assert_awaited_once_with(view=None)
+        self.assertIn("Shared in <#77>", self.told(clicks[0]))
+        clicks[1].response.defer.assert_awaited_once_with()
+        clicks[1].followup.send.assert_not_awaited()
+
+    async def test_share_is_refused(self):
+        guild = self.private_server(1, counts=[("2026-12-27 12:00", 1, 5, 5, 0)])
+        post, general, member = await self.private_wrapped(guild), guild.system_channel, guild.get_member(1)
+        people, allowed = guild.get_member, general.permissions_for
+
+        async def refused():
+            with self.time_is("2026-12-31 20:05"):
+                click = await self.press_button(post, "2026-12-31 20:00", member)
+            self.assertIn("❌", self.told(click))
+            click.edit_original_response.assert_not_awaited()  # the button stays
+
+        guild.get_member = {}.get  # has left the server
+        await refused()
+        guild.get_member, general.permissions_for = people, lambda member: discord.Permissions.none()
+        await refused()
+        del self.channels[77]
+        await refused()
+        self.channels[77], general.permissions_for = general, allowed
+        general.send.assert_not_awaited()
+        for problem in (discord.Forbidden(MagicMock(status=403), "Missing Permissions"), OSError("no connection")):
+            general.send.side_effect = problem
+            await refused()
+        general.send.side_effect = None
+        with self.time_is("2026-12-31 20:05"):  # and works once the problem is gone
+            self.assertIn("Shared", self.told(await self.press_button(post, "2026-12-31 20:00", member)))
+
+    async def test_share_goes_where_both_may_write(self):
+        guild = self.private_server(1, counts=[("2026-12-27 12:00", 1, 5, 5, 0)])
+        guild.text_channels, chat = [], self.chat_channel(guild, 88, "παρέα" * 20, 1)
+        self.assertEqual((await self.private_wrapped(guild, chat)).kwargs["view"].children[0].item.label, "Share in #general")
+        # The bot posts where only it may write
+        welcome = guild.system_channel = self.chat_channel(guild, 78, "welcome")
+        guild.text_channels = [welcome, self.chat_channel(guild, 79, "rules"), self.chat_channel(guild, 80, "talk", 1),
+                               self.chat_channel(guild, 81, "games", 1)]
+        self.assertEqual((await self.private_wrapped(guild)).kwargs["view"].children[0].item.label, "Share in #talk")
+        guild.text_channels = []
+        post = await self.private_wrapped(guild, chat)
+        self.assertEqual(post.kwargs["view"].children[0].item.label, ("Share in #" + "παρέα" * 20)[:80])  # as long as Discord allows
+        with self.time_is("2026-12-31 20:05"):
+            self.assertIn("<#88>", self.told(await self.press_button(post, "2026-12-31 20:00", guild.get_member(1))))
+        chat.send.assert_awaited_once()
+        chat.permissions_for = lambda member: discord.Permissions(send_messages=member is not guild.me)
+        self.assertIsNone((await self.private_wrapped(guild, chat)).kwargs["view"])
+        guild.system_channel = None
+        thread = MagicMock(discord.Thread, id=99)
+        thread.name, thread.permissions_for = "x", lambda member: discord.Permissions(send_messages_in_threads=True)
+        self.assertEqual((await self.private_wrapped(guild, thread)).kwargs["view"].children[0].item.label, "Share in #x")
+        thread.permissions_for = lambda member: discord.Permissions(send_messages=True)
+        self.assertIsNone((await self.private_wrapped(guild, thread)).kwargs["view"])
 
     async def test_badges_command(self):
         guild = self.wrapped_server(1, 2, counts=[

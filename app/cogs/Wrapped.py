@@ -102,19 +102,62 @@ async def read(picture):
     return picture and await picture.replace(size=256, format="png").read()
 
 
+def can_write(channel, member):
+    allowed = channel.permissions_for(member)
+    return allowed.send_messages_in_threads if isinstance(channel, discord.Thread) else allowed.send_messages
+
+
+class SendMine(discord.ui.View):
+    """The button under the wrapped of a server. This one view serves every server, also after a restart"""
+
+    def __init__(self, cog):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Send me mine", emoji="📬", custom_id="wrapped:mine")
+    async def mine(self, interaction, button):
+        if self.cog.clicks.update_rate_limit(interaction):
+            return await interaction.response.send_message("⏳ You just clicked. Try again in a few seconds.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        year = wrapped_year(interaction.message.created_at)  # an old post keeps its year
+        await interaction.followup.send(
+            await self.cog.send_privately(interaction.user, interaction.channel, year), ephemeral=True)
+
+
+class Share(discord.ui.DynamicItem[discord.ui.Button], template=r"wrapped:share:(\d+):(\d+)"):
+    """The button under a private wrapped. Its id holds the channel and the year, because a private message has no server"""
+
+    def __init__(self, channel_id, year, label="Share"):
+        super().__init__(discord.ui.Button(label=label, emoji="📣", custom_id=f"wrapped:share:{channel_id}:{year}"))
+        self.channel_id, self.year = int(channel_id), int(year)
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(*match.groups())
+
+    async def callback(self, interaction):
+        await interaction.client.get_cog("Wrapped").share(interaction, self.channel_id, self.year)
+
+
 class Wrapped(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.clicks = commands.CooldownMapping.from_cooldown(1, 15, lambda interaction: interaction.user.id)
+        self.shared = set()  # private messages that are being shared or were shared
+        # Clicks on messages from before a restart come here
+        self.send_mine = SendMine(self)
+        bot.add_view(self.send_mine)
+        bot.add_dynamic_items(Share)
         self.posted = settings.load("wrapped_posted")  # guild id -> year of the last post
         self.every_five_minutes.start()
 
     def cog_unload(self):
         self.every_five_minutes.cancel()
 
-    def sum_up(self, guild, member=None):
+    def sum_up(self, guild, member=None, year=None):
         """Return (text, year, days, numbers, badges) of a server or one person, or None if nothing was counted"""
         stats, now = self.bot.get_cog("Stats"), discord.utils.utcnow()
-        year, duration = wrapped_year(now), self.bot.get_cog("Awards").duration
+        year, duration = year or wrapped_year(now), self.bot.get_cog("Awards").duration
         first, end = (int(datetime(y, 1, 1, tzinfo=timezone.utc).timestamp()) // 86400 for y in (year, year + 1))
         since = stats.since(guild.id) or int(now.timestamp()) // 3600
         whole = since // 24 <= first  # or there is only voice from the last part of the year
@@ -165,12 +208,13 @@ class Wrapped(commands.Cog):
             lines.append("-# I'm still reading the older messages, so some are missing.")
         return "\n".join(lines), year, days, numbers, badges
 
-    async def show(self, place, guild, member=None, ping=False):
+    async def show(self, place, guild, member=None, ping=False, year=None, note="", view=None):
         """Send the picture and the text there. False when nothing was counted."""
-        found = self.sum_up(guild, member)
+        found = self.sum_up(guild, member, year)
         if not found:
             return False
         text, year, days, numbers, badges = found
+        text, view = text + note, view if member else self.send_mine
         # Each once, because Discord refuses a list with the same person twice
         winners = {holder for holder, *_ in badges}
         mentions = discord.AllowedMentions(everyone=False, roles=False, users=list(winners) if ping else False)
@@ -179,11 +223,51 @@ class Wrapped(commands.Cog):
             picture = await asyncio.to_thread(
                 draw, year, await read(member.display_avatar if member else guild.icon), days, numbers,
                 [(faces[holder], label) for holder, _, label, _ in badges if not member])
-            await place.send(text, file=discord.File(picture, "wrapped.png"), allowed_mentions=mentions)
+            await place.send(text, file=discord.File(picture, "wrapped.png"), allowed_mentions=mentions, view=view)
         except Exception as e:
             print(f"Sending the wrapped without a picture: {e}")
-            await place.send(text, allowed_mentions=mentions)
+            await place.send(text, allowed_mentions=mentions, view=view)
         return True
+
+    # Only when somebody asks. Discord may block a bot that writes to everyone by itself.
+    async def send_privately(self, member, here, year=None):
+        """Send somebody their year as a private message. Return what to answer where they asked for it."""
+        guild, year, view = member.guild, year or wrapped_year(discord.utils.utcnow()), None
+        # The post of 31 December can be in a channel where only the bot may write
+        for channel in (guild.system_channel, here, *guild.text_channels):
+            if channel and can_write(channel, member) and can_write(channel, guild.me):
+                view = discord.ui.View(timeout=None).add_item(Share(channel.id, year, f"Share in #{channel.name}"[:80]))
+                break
+        try:
+            if not await self.show(member, guild, member, year=year, view=view,
+                                   note="\n-# To send it to a friend, forward this message."):
+                return f"📭 Nothing counted for {member.mention} in {year}."
+        except discord.Forbidden:
+            return ("❌ I can't send you a private message. Allow direct messages in the **Privacy Settings** of this server "
+                    "and try again.")
+        except Exception as e:
+            print(f"Error sending a private wrapped in {guild.name}: {e}")
+            return "❌ That did not work. Try again in a minute."
+        return "📬 Sent! Look at your private messages."
+
+    async def share(self, interaction, channel_id, year):
+        await interaction.response.defer()
+        if interaction.message.id in self.shared:  # a second click before the button was gone
+            return
+        self.shared.add(interaction.message.id)
+        channel, shown = self.bot.get_channel(channel_id), False
+        member = channel and channel.guild.get_member(interaction.user.id)
+        try:
+            if member and can_write(channel, member):
+                shown = await self.show(channel, channel.guild, member, year=year)
+        except Exception as e:  # also a lost connection, or the button would stay dead
+            print(f"Error sharing a wrapped in {channel.guild.name}: {e}")
+        if not shown:
+            self.shared.discard(interaction.message.id)
+            return await interaction.followup.send("❌ That did not work. We both must be able to write in that channel.",
+                                                   ephemeral=True)
+        await interaction.edit_original_response(view=None)
+        await interaction.followup.send(f"📣 Shared in {channel.mention}.", ephemeral=True)
 
     @tasks.loop(minutes=5)
     async def every_five_minutes(self):
@@ -213,11 +297,15 @@ class Wrapped(commands.Cog):
 
     # A mistyped name must not use up the turn
     @commands.command(cooldown_after_parsing=True,
-                      help="Show your year in a picture. `!wrapped @somebody` shows another person's and "
-                           "`!wrapped server` the server's, which is also posted on 31 December.")
+                      help="Show your year in a picture. `!wrapped dm` sends it to you as a private message, where you "
+                           "can share it. `!wrapped @somebody` shows another person's and `!wrapped server` the "
+                           "server's, which is also posted on 31 December.")
     @commands.cooldown(1, 15, commands.BucketType.user)
     @commands.guild_only()
-    async def wrapped(self, ctx, who: typing.Literal["server"] | discord.Member = None):
+    async def wrapped(self, ctx, who: typing.Literal["server", "dm"] | discord.Member = None):
+        if who == "dm":
+            return await ctx.send(await self.send_privately(ctx.author, ctx.channel),
+                                  allowed_mentions=discord.AllowedMentions.none())
         member = None if who == "server" else who or ctx.author
         if not await self.show(ctx, ctx.guild, member):
             await ctx.send(f"📭 Nothing counted{f' for {member.mention}' if member else ''} "

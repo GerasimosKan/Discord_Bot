@@ -22,6 +22,7 @@ Feel free to do both  :wink::upside_down_face:
 - Weekly awards every Sunday evening: most time in voice, AFK king and top song; `!awards` shows who leads so far
 - Badges for the last month: `!badges` shows who has the most messages, time in voice, active days, `!guess` points and AFK time
 - `!wrapped` shows your year in a picture, `!wrapped @member` somebody else's and `!wrapped server` that of the whole server, which the bot also posts on 31 December
+- `!wrapped dm`, or the button under the wrapped of the server, sends you yours as a private message. There you can share it in the server with one click, or forward it to a friend
 - Welcomes new members and gives theme roles
 - `!onthisday` shows something posted in the channel on this date in an earlier year; `!onthisday on` does it every day
 - Dashboard: a web page with a password, to plan events, see who is around, write as the bot and change its settings
