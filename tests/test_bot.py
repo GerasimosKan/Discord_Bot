@@ -36,6 +36,7 @@ guild_ids = itertools.count(1)
 class BotTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = MyBot()
+        self.bot._ready = asyncio.Event()  # as after the login
         self.bot.loop = MagicMock()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -55,10 +56,11 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.bot.get_cog("Awards").every_minute.cancel()
         self.bot.get_cog("OnThisDay").daily.cancel()
         self.bot.get_cog("Events").every_minute.cancel()
+        self.bot.get_cog("Wrapped").every_five_minutes.cancel()
         self.bot.get_cog("Stats").cog_unload()  # Windows cannot delete an open file
 
     async def test_all_cogs_load(self):
-        self.assertEqual(len(self.bot.cogs), 14)
+        self.assertEqual(len(self.bot.cogs), 15)
 
     async def test_revoke_needs_manage_messages(self):
         ctx = MagicMock(permissions=discord.Permissions.none())
@@ -651,6 +653,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         """Load every cog again, as after a restart"""
         await self.asyncTearDown()
         self.bot = MyBot()
+        self.bot._ready = asyncio.Event()
         self.bot.loop = MagicMock()
         with patch("threading.Thread"):
             await self.bot.setup_hook()
@@ -1965,15 +1968,659 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             await self.restart()
         put_aside.assert_not_called()
 
-    async def test_stats_forget_after_a_year(self):
+    async def test_stats_are_kept_for_years(self):
         guild = self.server(self.person(1))
-        now = datetime.now(timezone.utc)
-        for days in (367, 365):
-            await self.stats_minutes((now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M"), guild)
+        for day in ("2023-03-01 12:00", "2026-12-21 12:00"):
+            await self.stats_minutes(day, guild)
         await self.restart()
         cog = self.bot.get_cog("Stats")
-        self.assertEqual(cog.members(guild.id, 0), {1: (0, 1, 0)})
-        self.assertEqual(cog.since(guild.id), int(now.timestamp()) // 3600 - 365 * 24)
+        self.assertEqual(cog.members(guild.id, 0), {1: (0, 2, 0)})
+        self.assertEqual(cog.since(guild.id), self.hour("2023-03-01 12:00"))
+
+    async def test_stats_of_the_version_before_are_kept(self):
+        await self.asyncTearDown()
+        path, first = pathlib.Path(settings.FOLDER, "stats.db"), self.hour("2025-12-01 12:00")
+        path.unlink()
+        with contextlib.closing(sqlite3.connect(path)) as old, old:
+            old.execute("""create table if not exists main.activity (
+    guild integer, member integer, hour integer, messages integer, voice integer, afk integer,
+    primary key (guild, member, hour)) without rowid""")
+            old.executemany("insert into activity values (5, ?, ?, ?, ?, ?)", [(1, first, 2, 3, 0), (2, first + 24, 0, 0, 7)])
+        await self.restart()
+        cog = self.bot.get_cog("Stats")
+        self.assertFalse(pathlib.Path(f"{path}.bad").exists())
+        self.assertEqual((cog.members(5, 0), cog.since(5)), ({1: (2, 3, 0), 2: (0, 0, 7)}, first))
+        self.assertEqual(cog.days(5, 0, history=True), [(1, first // 24, 2, 3, 0), (2, first // 24 + 1, 0, 0, 7)])
+        self.assertIsNone(cog.top_song(5, 2025))
+
+    async def test_stats_per_day(self):
+        cog, noon = self.bot.get_cog("Stats"), self.hour("2026-12-21 12:00")
+        for hour, person, counts in ((noon, 1, (1, 2, 0)), (noon + 11, 1, (4, 0, 0)), (noon + 12, 1, (0, 1, 0)),
+                                     (noon + 12, 2, (0, 0, 9))):
+            with patch("cogs.Stats.time.time", return_value=hour * 3600 + 5):
+                cog.add(5, person, *counts)
+        with cog.db:
+            cog.db.execute("insert into main.history values (5, 1, ?, 7, 0, 0), (6, 1, ?, 1, 0, 0)", (noon - 1, noon - 1))
+        day = noon // 24
+        self.assertEqual(cog.days(5, 0), [(1, day, 5, 2, 0), (1, day + 1, 0, 1, 0), (2, day + 1, 0, 0, 9)])
+        self.assertEqual(cog.days(5, noon + 11, noon + 12), [(1, day, 4, 0, 0)])  # without the hour of the end
+        self.assertEqual(cog.days(5, 0, noon + 1, history=True), [(1, day, 8, 2, 0)])
+        self.assertEqual((cog.since(5), cog.members(5, 0)[1]), (noon, (5, 3, 0)))  # only what was counted live
+
+    async def test_badges_go_to_the_best_people(self):
+        cog, noon = self.bot.get_cog("Stats"), self.hour("2026-12-21 12:00")
+        guild = self.server(*map(self.person, (1, 2, 3)), self.person(9, bot=True))
+        points = self.bot.get_cog("Guess").scores(guild.id)
+
+        def badges(*hours, **more):
+            return [(member.id, *rest) for member, *rest in cog.holders(guild, *hours, **more)]
+
+        self.assertEqual(badges(0), [])
+        for hour, person, counts in (
+                (noon, 3, (1234, 0, 0)), (noon, 2, (1, 1864, 0)), (noon + 24, 2, (1, 0, 0)), (noon + 48, 2, (0, 1, 0)),
+                *((noon + 24 * day, 1, (0, 0, 1265)) for day in range(4)),  # being away is not being active
+                (noon + 72, 3, (0, 1, 0)),
+                (noon, 4, (9999, 9999, 9999)), (noon + 24, 9, (9999, 9999, 9999))):  # not there any more, a bot
+            with patch("cogs.Stats.time.time", return_value=hour * 3600):
+                cog.add(guild.id, person, *counts)
+        points.update({1: 1, 3: 1, 4: 50})
+        self.assertEqual(badges(0), [
+            (3, "💬", "Most messages", "1,234 messages"), (2, "🎙️", "Most time in voice", "31 h 5 min"),
+            (2, "📆", "Most days active", "3 days"),
+            (3, "🎯", "Most !guess points", "1 point"),  # a tie, but person 3 writes more
+            (1, "😴", "AFK king", "84 h 20 min")])
+        self.assertEqual(badges(noon, noon + 1)[2], (3, "📆", "Most days active", "1 day"))
+        self.assertEqual(badges(noon + 24)[0], (2, "💬", "Most messages", "1 message"))
+        # Nobody writes on that day, so the time in voice decides, and there is no badge for nothing
+        points.update({1: 7, 2: 7, 3: 7})
+        self.assertEqual(badges(noon + 72), [(3, "🎙️", "Most time in voice", "1 min"), (3, "📆", "Most days active", "1 day"),
+                                             (3, "🎯", "Most !guess points", "7 points"), (1, "😴", "AFK king", "21 h 5 min")])
+        with cog.db:
+            cog.db.execute("insert into main.history values (?, 1, ?, 5000, 0, 0)", (guild.id, noon - 48))
+        self.assertEqual(badges(0)[0][0], 3)
+        self.assertEqual(badges(0, history=True)[0], (1, "💬", "Most messages", "5,000 messages"))
+
+    async def test_stats_count_the_songs_that_each_person_hears(self):
+        music, ctx, vc = self.music("Μπαλάντα")
+        guild, people = self.server(), [NS(id=1, bot=False), NS(id=2, bot=False), NS(id=9, bot=True)]
+        guild.id, guild.voice_client, vc.channel = ctx.guild.id, vc, NS(members=people)
+        await music.play_next(ctx)
+        song = music.current[guild.id]
+        await self.stats_minutes("2026-12-31 23:58", guild, minutes=3)
+        vc.channel.members = people[1:]
+        await self.stats_minutes("2027-01-01 00:01", guild)
+        for number, other in enumerate(({**song, "live": True}, {**song, "clip": 15}, None)):
+            music.current[guild.id] = other
+            await self.stats_minutes(f"2027-01-01 00:1{number}", guild)
+        music.current[guild.id] = {**song, "title": "Zorba"}
+        await self.stats_minutes("2027-01-01 00:20", guild)
+        vc.pause()
+        await self.stats_minutes("2027-01-01 00:30", guild, minutes=5)
+        for restarted in (False, True):
+            if restarted:
+                await self.restart()
+            cog = self.bot.get_cog("Stats")
+            self.assertEqual([cog.top_song(guild.id, 2026, person) for person in (None, 1, 2, 9)],
+                             [("Μπαλάντα", 4), ("Μπαλάντα", 2), ("Μπαλάντα", 2), None])
+            self.assertEqual([cog.top_song(guild.id, 2027, person) for person in (None, 1, 2)],
+                             [("Μπαλάντα", 3), ("Μπαλάντα", 1), ("Μπαλάντα", 2)])
+            self.assertIsNone(cog.top_song(guild.id + 1000, 2026))
+
+    def old_server(self, number=None):
+        """A real server of discord.py: channels 1 to 4 are text, voice, stage and forum, 5 is a thread in 1.
+        Discord's side is not real: self.written is {channel id: messages}, and self.refused what it does instead of answering."""
+        number, http = number or 10**18 + 100 * next(guild_ids), self.bot.http
+        if not hasattr(self, "written"):
+            self.written, self.archived, self.refused, self.asked = {}, {}, {}, []
+
+        async def answer(channel_id, before):
+            await asyncio.sleep(0)
+            self.asked.append(channel_id)
+            if channel_id in self.refused:
+                await self.refused[channel_id]()
+
+        async def logs_from(channel_id, limit, before=None, after=None, around=None):
+            await answer(channel_id, before)
+            found = sorted((m for m in self.written.get(channel_id, ()) if not after or int(m["id"]) > after),
+                           key=lambda m: int(m["id"]))
+            # Discord begins at the given end, but the newest one always comes first
+            found = found[:limit] if after else [m for m in found if not before or int(m["id"]) < before][-limit:]
+            return found[::-1]
+
+        async def get_public_archived_threads(channel_id, before=None, limit=50):
+            await answer(channel_id, before)
+            found = sorted((thread for thread in self.archived.get(channel_id, ())
+                            if not before or thread["thread_metadata"]["archive_timestamp"] < before),
+                           key=lambda thread: thread["thread_metadata"]["archive_timestamp"], reverse=True)
+            return {"threads": found[:limit], "has_more": len(found) > limit}
+
+        http.logs_from, http.get_public_archived_threads = logs_from, get_public_archived_threads
+        self.bot._connection._add_guild_from_data({
+            "id": number, "name": "Παρέα", "unavailable": False, "roles": [], "members": [],
+            "channels": [{"id": number + offset, "type": kind, "name": name, "position": offset, "permission_overwrites": [],
+                          "bitrate": 64000, "user_limit": 0}
+                         for offset, kind, name in ((1, 0, "general"), (2, 2, "Σαλόνι"), (3, 13, "Stage"), (4, 15, "Forum"))],
+            "threads": [self.thread(number + 5, number + 1)]})
+        return self.bot.get_guild(number)
+
+    @staticmethod
+    def thread(number, parent, archived=None):
+        return {"id": number, "parent_id": parent, "guild_id": parent // 100 * 100, "owner_id": 1, "name": "thread", "type": 11,
+                "message_count": 1, "member_count": 1,
+                "thread_metadata": {"archived": bool(archived), "auto_archive_duration": 60,
+                                    "archive_timestamp": f"{archived or '2026-12-01'}T00:00:00+00:00"}}
+
+    def write(self, channel_id, person, day, kind=0, bot=False, count=1):
+        """Write messages in the past, one millisecond after the other"""
+        messages = self.written.setdefault(channel_id, [])
+        first = discord.utils.time_snowflake(datetime.fromisoformat(f"{day}Z")) + len(messages)
+        messages.extend(
+            {"id": str(first + (number << 22)), "type": kind, "content": "secret", "edited_timestamp": None,
+             "author": {**self.user_data(person), "bot": bot}} for number in range(count))
+
+    async def read_old(self, day):
+        """Run the hourly check for old messages. Returns the lines of the log."""
+        cog, log = self.bot.get_cog("Stats"), []
+        with patch("cogs.Stats.time.time", return_value=datetime.fromisoformat(f"{day}Z").timestamp()), \
+                patch("builtins.print", log.append):
+            await cog.every_hour.coro(cog)
+        return log
+
+    async def until_asked(self):
+        """Wait until the bot asks Discord for something"""
+        async with asyncio.timeout(5):
+            while not self.asked:
+                await asyncio.sleep(0)
+
+    def old(self, guild):
+        """The stored old messages: {(person, hour): number}"""
+        return {(person, hour): number for person, hour, number in self.bot.get_cog("Stats").db.execute(
+            "select member, hour, messages from main.history where guild = ?", (guild.id,))}
+
+    async def test_old_messages_are_counted(self):
+        guild, kinds = self.old_server(), discord.MessageType
+        text, voice, stage, forum, thread = (guild.id + offset for offset in range(1, 6))
+        self.write(text, 1, "2025-12-31 23:59:59.900", count=350)  # 100 of them last year, and more than two answers of Discord
+        self.write(text, 2, "2026-05-05 12:00", kind=kinds.reply.value)
+        self.write(text, 2, "2026-05-05 12:00:01", kind=kinds.new_member.value)
+        self.write(text, 8, "2026-05-05 12:00:02", bot=True)
+        self.write(text, 3, "2026-12-27 09:59:59.900", count=300)  # 200 of them after the counting began
+        for channel in (voice, stage, thread):
+            self.write(channel, 4, "2026-07-01 10:00")
+        # More threads than discord.py asks for by default, each archived on another day
+        self.archived = {parent: [self.thread(parent * 1000 + number, parent, str(datetime(2026, 1, 1) + timedelta(number))[:10])
+                                  for number in range(130)] for parent in (text, forum)}
+        for old in (*self.archived[text], *self.archived[forum]):
+            self.write(old["id"], 5, "2026-08-01 10:00")
+        with patch("cogs.Stats.time.time", return_value=self.hour("2026-12-27 10:00") * 3600 + 5):
+            self.bot.get_cog("Stats").add(guild.id, 3, messages=200)
+        log = await self.read_old("2026-12-27 15:30")
+        self.assertEqual(self.old(guild), {(1, self.hour("2026-01-01 00:00")): 250, (2, self.hour("2026-05-05 12:00")): 1,
+                                           (3, self.hour("2026-12-27 09:00")): 100, (4, self.hour("2026-07-01 10:00")): 3,
+                                           (5, self.hour("2026-08-01 10:00")): 260})
+        self.assertEqual(len(log), 1)
+        self.assertRegex(log[0], "Παρέα.* 614 .* 265 .* 0 ")
+        self.assertEqual(self.bot.get_cog("Stats").read, {guild.id})
+        self.assertEqual(self.bot.get_cog("Stats").since(guild.id), self.hour("2026-12-27 10:00"))
+        # Once is enough, also after a restart
+        for restarted in (False, True):
+            if restarted:
+                await self.restart()
+                self.old_server(guild.id)
+            self.asked.clear()
+            self.assertEqual((await self.read_old("2026-12-27 16:30"), self.asked), ([], []))
+            self.assertEqual(self.bot.get_cog("Stats").read, {guild.id})
+        self.assertNotIn(b"secret", pathlib.Path(settings.FOLDER, "stats.db").read_bytes())
+
+    async def test_old_messages_before_anything_was_counted(self):
+        guild, silent = self.old_server(), self.old_server()
+        self.write(guild.id + 1, 1, "2026-12-31 23:59:59.900", count=200)
+        self.assertEqual(len(await self.read_old("2026-12-31 23:59:59")), 2)
+        self.assertEqual((self.old(guild), self.old(silent)), ({}, {}))
+        self.assertEqual(self.bot.get_cog("Stats").read, {guild.id, silent.id})  # no messages is an answer too
+        # Another start, now in the hour after them
+        await self.restart()
+        self.old_server(guild.id)
+        await self.read_old("2027-01-01 00:59")
+        self.assertEqual(self.old(guild), {})
+        await self.restart()
+        self.old_server(guild.id)
+        await self.read_old("2027-01-01 01:00")
+        self.assertEqual(self.old(guild), {(1, self.hour("2027-01-01 00:00")): 100})
+
+    def refuse(self, status, code=0):
+        async def answer():
+            raise {403: discord.Forbidden, 404: discord.NotFound, 503: discord.DiscordServerError}[status](
+                NS(status=status, reason="no"), {"code": code, "message": "line 1\nline 2"})
+        return answer
+
+    async def test_old_messages_where_the_bot_may_not_read(self):
+        guild = self.old_server()
+        text, voice, stage, forum, thread = (guild.id + offset for offset in range(1, 6))
+        for channel in (text, voice, stage, thread):
+            self.write(channel, channel - guild.id, "2026-07-01 10:00")
+        self.refused = {text: self.refuse(403), forum: self.refuse(403), thread: self.refuse(404)}
+        log = await self.read_old("2026-12-27 10:30")
+        self.assertEqual({person for person, _ in self.old(guild)}, {2, 3})
+        self.assertRegex(log[0], " 2 .* 2 .* 3 ")
+        self.assertEqual(self.bot.get_cog("Stats").read, {guild.id})
+
+    async def test_old_messages_are_all_stored_or_none(self):
+        guild, other = self.old_server(), self.old_server()
+        cog, one = self.bot.get_cog("Stats"), {(1, self.hour("2026-07-01 10:00")): 1}
+        for server in (guild, other):
+            self.write(server.id + 1, 1, "2026-07-01 10:00")
+        self.refused = {guild.id + 3: self.refuse(503)}
+        log = await self.read_old("2026-12-27 10:30")
+        self.assertEqual((self.old(guild), self.old(other), cog.read), ({}, one, {other.id}))
+        self.assertEqual([("Stage" in line, "503" in line, "\n" in line) for line in log if "Error" in line], [(True, True, False)])
+        self.refused = {guild.id + 3: AsyncMock(side_effect=TimeoutError)}
+        self.assertIn("TimeoutError", str(await self.read_old("2026-12-27 11:30")))
+        self.refused = {}
+        for person in range(2, 2000):
+            self.write(guild.id + 2, person, "2026-07-01 10:00")
+        cog.db.execute("pragma main.max_page_count = 1")  # SQLite then says that the disk is full
+        self.assertIn("full", str(await self.read_old("2026-12-27 12:30")))
+        self.assertEqual((self.old(guild), cog.read), ({}, {other.id}))
+        cog.db.execute("pragma main.max_page_count = 1000000")
+        await self.read_old("2026-12-27 13:30")
+        self.assertEqual((len(self.old(guild)), set(self.old(guild).values()), cog.read), (1999, {1}, {guild.id, other.id}))
+
+    async def test_old_messages_of_a_server_that_goes_away_meanwhile(self):
+        """Every channel is refused then, and that must not look like a finished server"""
+        state = self.bot._connection
+        for gone in (True, False):
+            guild, other = self.old_server(), self.old_server()
+
+            async def leave():
+                state.parsers["GUILD_DELETE"]({"id": guild.id} if gone else {"id": guild.id, "unavailable": True})
+                await self.refuse(403)()
+
+            self.refused = {guild.id + 2: leave} | {guild.id + offset: self.refuse(403) for offset in (3, 4, 5)}
+            for server in (guild, other):
+                self.write(server.id + 1, 1, "2026-07-01 10:00")
+            log = await self.read_old("2026-12-27 10:30")
+            self.assertEqual((self.old(guild), len(self.old(other))), ({}, 1))
+            self.assertNotIn(guild.id, self.bot.get_cog("Stats").read)
+            self.assertEqual(len(log), 2)
+            self.asked.clear()
+            await self.read_old("2026-12-27 11:30")
+            self.assertEqual(self.asked, [])
+            self.refused = {}
+            self.old_server(guild.id)
+            await self.read_old("2026-12-27 12:30")
+            self.assertEqual(len(self.old(guild)), 1)
+
+    async def test_everything_goes_on_while_old_messages_are_read(self):
+        guild, person, answer = self.old_server(), self.person(7), asyncio.Event()
+        cog, before, after = self.bot.get_cog("Stats"), self.hour("2026-12-27 10:00"), self.hour("2026-12-27 11:00")
+        self.write(guild.id + 1, 1, "2026-12-27 09:30")
+        self.refused = {guild.id + 1: answer.wait}  # Discord is slow
+        reading = asyncio.create_task(self.read_old("2026-12-27 10:59:30"))
+        await self.until_asked()
+        # Meanwhile a minute is counted, and people write in channels that are read later
+        guild_in_voice = self.server(person)
+        guild_in_voice.id = guild.id
+        for time_of_day, author in (("10:59:40", 1), ("11:00:05", 2)):
+            await self.stats_minutes(f"2026-12-27 {time_of_day}", guild_in_voice, messages=[(guild, author)])
+            self.write(guild.id + 2, author, f"2026-12-27 {time_of_day}")
+        self.assertFalse(reading.done())
+        answer.set()
+        await reading
+        self.assertEqual(cog.members(guild.id, 0), {1: (1, 0, 0), 2: (1, 0, 0), 7: (0, 1, 0)})
+        self.assertEqual(self.old(guild), {(1, before - 1): 1})
+        self.assertEqual(cog.hours(guild.id, 0), [(before, 1, 1), (after, 1, 0)])
+
+    async def test_a_thread_that_moves_while_old_messages_are_read(self):
+        guild = self.old_server()
+        text, forum, active, sleeping = guild.id + 1, guild.id + 4, guild.id + 5, guild.id + 6
+        self.write(active, 1, "2026-07-01 10:00")
+        self.write(sleeping, 2, "2026-07-01 10:00")
+
+        async def move():
+            """One is archived before Discord is asked for the archived ones, and the other one is opened again"""
+            self.refused = {}
+            self.archived = {text: [self.thread(active, text, "2026-12-27")]}
+            for thread in (self.archived[text][0], self.thread(sleeping, forum)):
+                self.bot._connection.parsers["THREAD_UPDATE"](thread)
+
+        self.refused = {text: move}
+        await self.read_old("2026-12-27 10:30")
+        self.assertEqual(set(self.old(guild).items()), {((person, self.hour("2026-07-01 10:00")), 1) for person in (1, 2)})
+
+    async def test_old_messages_are_read_when_the_bot_is_ready(self):
+        guild, cog = self.old_server(), self.bot.get_cog("Stats")
+        self.assertEqual(cog.every_hour.hours, 1)
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.asked, [])
+        self.bot._ready.set()
+        for _ in range(100):
+            await asyncio.sleep(0)
+        self.assertEqual(cog.read, {guild.id})
+        cog.cog_unload()
+        await asyncio.sleep(0.01)
+        self.assertFalse(cog.every_hour.is_running())
+        await self.restart()  # while it waits for Discord
+        self.old_server(guild.id)
+        self.refused = {guild.id + 1: asyncio.Event().wait}
+        self.asked.clear()
+        self.bot._ready.set()
+        await self.until_asked()
+        self.bot.get_cog("Stats").cog_unload()
+        await asyncio.sleep(0.01)
+        self.assertFalse(self.bot.get_cog("Stats").every_hour.is_running())
+
+    def wrapped_server(self, *people, counts=(), old=(), songs=(), icon=True):
+        """A server with an icon and with (time, person, messages, voice, AFK) and (year, person, title, minutes) in the database"""
+        guild, stats = self.server(*map(self.person, people)), self.bot.get_cog("Stats")
+        guild.icon = self.person(0, avatar=(0, 0, 255, 255)).display_avatar if icon else None
+        with stats.db:
+            for table, rows in (("activity", counts), ("history", old)):
+                stats.db.executemany(f"insert into main.{table} values (?, ?, ?, ?, ?, ?)", [
+                    (guild.id, person, self.hour(day), *numbers) for day, person, *numbers in rows])
+            stats.db.executemany("insert into main.songs values (?, ?, ?, ?, ?)", [
+                (guild.id, person, year, title, minutes) for year, person, title, minutes in songs])
+        stats.read.add(guild.id)
+        return guild
+
+    @staticmethod
+    def time_is(day):
+        return patch("cogs.Wrapped.discord.utils.utcnow", return_value=datetime.fromisoformat(f"{day}+00:00"))
+
+    async def wrapped(self, day, guild, who=None):
+        """Person 1 types !wrapped: (text, what was given to the drawing or None)"""
+        ctx = MagicMock(send=AsyncMock(), guild=guild, author=guild.get_member(1))
+        with self.time_is(day), patch("cogs.Wrapped.draw", return_value=BytesIO(b"png")) as draw:
+            text = await self.run_command(self.bot.get_cog("Wrapped"), ctx, "wrapped", who)
+        ctx.send.assert_awaited_once()
+        pinged = ctx.send.call_args.kwargs["allowed_mentions"]
+        self.assertEqual((pinged.everyone, pinged.roles, pinged.users), (False, False, False))
+        self.assertEqual("file" in ctx.send.call_args.kwargs, draw.called)
+        return text, draw.call_args and draw.call_args.args
+
+    @staticmethod
+    def lit(days):
+        return {number: count for number, count in enumerate(days) if count}
+
+    async def test_wrapped_of_a_person(self):
+        title = "**Μπαλ_άντα** [x](https://a.b) <@2>"
+        guild = self.wrapped_server(1, 2, 3, songs=[(2027, 1, title, 125), (2027, 2, "Zorba", 500), (2026, 1, "old", 999)], counts=[
+            ("2026-12-31 23:00", 1, 70, 70, 0), ("2028-01-01 00:00", 1, 70, 70, 0),  # other years
+            ("2027-02-10 12:00", 1, 1200, 30, 0), ("2027-02-10 20:00", 1, 34, 0, 0), ("2027-11-05 23:00", 1, 0, 1835, 0),
+            ("2027-11-06 12:00", 1, 0, 0, 6),  # being away is not being active
+            ("2027-03-01 00:00", 2, 5000, 0, 0), ("2027-03-01 00:00", 3, 1234, 1864, 7),
+            ("2027-03-01 00:00", 4, 9999, 9999, 99)])  # has left the server
+        text, (year, face, days, numbers, winners) = await self.wrapped("2028-01-15 12:00", guild)
+        self.assertEqual(text.split("\n"), [
+            "🎁 **Wrapped 2027** of <@1>", "💬 1,234 messages, 2nd of 3", "🎙️ 31 h 5 min in voice, 1st of 2",
+            "📆 2 days active, best month: November",
+            r"🎵 Most heard song: **\*\*Μπαλ\_άντα\*\* \[x](https://a.b) <@2>**, 2 h 5 min",
+            "🏅 🎙️ Most time in voice, 📆 Most days active"])
+        self.assertEqual((year, len(days), self.lit(days)), (2027, 365, {40: 1264, 308: 1835}))
+        self.assertNotIn(None, days)
+        self.assertEqual(numbers, [("1,234", "messages"), ("31", "hours in voice"), ("2", "days active"), ("Nov", "best month")])
+        self.assertEqual(Image.open(BytesIO(face)).getpixel((9, 9)), (255, 0, 0, 255))
+        self.assertFalse(winners)
+        text, (*_, numbers, _) = await self.wrapped("2028-01-15 12:00", guild, guild.get_member(2))
+        self.assertIn("of <@2>\n💬 5,000 messages, 1st of 3\n🎙️ 0 min in voice\n📆 1 day active, best month: March\n", text)
+        self.assertEqual(numbers[1:3], [("0", "minutes in voice"), ("1", "day active")])
+        self.assertIn("1,234 messages, 2nd of 3", (await self.wrapped("2028-01-15 12:00", guild, guild.get_member(3)))[0])
+
+    async def test_wrapped_places(self):
+        rank = sys.modules["cogs.Wrapped"].rank
+        self.assertEqual([rank(range(200), 200 - place) for place in (1, 2, 3, 4, 11, 12, 13, 21, 112, 199)], [
+            f", {place} of 199" for place in ("1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "112th", "199th")])
+        self.assertEqual(rank([5, 0], 0), "")
+
+    async def test_wrapped_when_only_messages_cover_the_year(self):
+        """Voice of the last five days must not outshine the year"""
+        guild = self.wrapped_server(1, 2, old=[("2026-03-02 10:00", 1, 20, 0, 0)], songs=[(2026, 1, "Zorba", 3)], counts=[
+            ("2026-12-27 12:00", 1, 0, 300, 0), ("2026-12-28 09:00", 1, 2, 100, 0), ("2026-12-28 09:00", 2, 0, 61, 0)])
+        text, (_, _, days, numbers, _) = await self.wrapped("2026-12-31 20:00", guild)
+        self.assertIn("**Wrapped 2026** of", text)
+        self.assertIn("\n🎙️ 6 h 40 min in voice since 27 December, 1st of 2\n📆 3 days active, best month: March\n", text)
+        self.assertIn("**Zorba**, 3 min since I started counting songs", text)
+        self.assertEqual(self.lit(days), {60: 20, 360: 1, 361: 2})  # a day with only voice is still not a quiet day
+        self.assertEqual(numbers, [("22", "messages"), ("6", "hours in voice\nsince 27 Dec"), ("3", "days active"), ("Mar", "best month")])
+        text, (_, _, days, numbers, _) = await self.wrapped("2026-12-31 20:00", guild, "server")
+        self.assertIn("7 h 41 min in voice since 27 December\n", text)
+        self.assertIn("Most messages: <@1>, 22 messages", text)
+        self.assertEqual(self.lit(days), {60: 20, 360: 1, 361: 2})
+        _, (_, _, days, numbers, _) = await self.wrapped("2026-12-31 20:00", guild, guild.get_member(2))
+        self.assertEqual((self.lit(days), numbers[1], numbers[3][0]), ({361: 1}, ("1", "hour in voice\nsince 27 Dec"), "Dec"))
+        first = self.wrapped_server(1, counts=[("2026-01-01 23:00", 1, 1, 5, 0)])  # counted from the first day on
+        text, (_, _, days, numbers, _) = await self.wrapped("2026-12-31 20:00", first)
+        self.assertNotIn("since", text + numbers[1][1])
+        self.assertEqual((self.lit(days), numbers[:2]), ({0: 6}, [("1", "message"), ("5", "minutes in voice")]))
+        only_old = self.wrapped_server(1, old=[("2026-03-02 10:00", 1, 20, 0, 0)])  # nothing counted live yet
+        self.assertIn("0 min in voice since 31 December\n", (await self.wrapped("2026-12-31 20:00", only_old))[0])
+
+    async def test_wrapped_of_the_server(self):
+        guild = self.wrapped_server(1, 2, songs=[(2027, 1, "Zorba", 70), (2027, 2, "Zorba", 50), (2027, 4, "b", 100)], counts=[
+            ("2026-12-27 12:00", 1, 0, 1, 0), ("2027-06-01 12:00", 1, 1000, 0, 0), ("2027-06-01 13:00", 2, 5, 90, 0),
+            ("2027-06-02 12:00", 1, 1, 0, 0), ("2027-07-01 12:00", 4, 3000, 60, 0)])  # person 4 has left the server
+        text, (year, face, days, numbers, winners) = await self.wrapped("2027-12-31 20:00", guild, "server")
+        self.assertEqual(text.split("\n"), [
+            "🎁 **Wrapped 2027** of this server", "💬 4,006 messages", "🎙️ 2 h 30 min in voice", "📆 3 days active, best month: July",
+            "🎵 Most heard song: **Zorba**, 2 h 0 min", "💬 Most messages: <@1>, 1,001 messages",
+            "🎙️ Most time in voice: <@2>, 1 h 30 min", "📆 Most days active: <@1>, 2 days", "Type `!wrapped` for your own."])
+        self.assertEqual((year, self.lit(days)), (2027, {151: 1095, 152: 1, 181: 3060}))
+        self.assertEqual(numbers, [("4,006", "messages"), ("2", "hours in voice"), ("3", "days active"), ("Jul", "best month")])
+        self.assertEqual(Image.open(BytesIO(face)).getpixel((9, 9)), (0, 0, 255, 255))
+        self.assertEqual([label for _, label in winners], ["Most messages", "Most time in voice", "Most days active"])
+        self.assertEqual({Image.open(BytesIO(picture)).getpixel((9, 9)) for picture, _ in winners}, {(255, 0, 0, 255)})
+        guild.icon = None
+        self.assertIsNone((await self.wrapped("2027-12-31 20:00", guild, "server"))[1][1])
+
+    async def test_wrapped_takes_the_last_year_until_the_end_of_january(self):
+        guild = self.wrapped_server(1, counts=[("2026-07-01 12:00", 1, 5, 0, 0), ("2027-01-01 00:00", 1, 7, 0, 0),
+                                               ("2028-02-29 23:00", 1, 8, 0, 0)])
+        for day, name, messages, came, length in (
+                ("2026-12-30 23:59", "2026 so far", 5, 364, 365), ("2026-12-31 00:00", "2026", 5, 365, 365),
+                ("2027-01-01 00:00", "2026", 5, 365, 365), ("2027-01-31 23:59", "2026", 5, 365, 365),
+                ("2027-02-01 00:00", "2027 so far", 7, 32, 365), ("2028-03-01 00:00", "2028 so far", 8, 61, 366),
+                ("2029-01-31 23:59", "2028", 8, 366, 366)):
+            text, (year, _, days, _, _) = await self.wrapped(day, guild)
+            self.assertIn(f"**Wrapped {name}** of <@1>\n💬 {messages} messages", text)
+            self.assertEqual((year, len(days), days.count(None)), (int(name[:4]), length, length - came))
+            self.assertNotIn(None, days[:came])
+
+    async def test_wrapped_without_anything(self):
+        guild = self.wrapped_server(1, 2, counts=[("2026-12-27 12:00", 1, 1, 1, 0), ("2026-12-27 12:00", 2, 0, 0, 9)])
+        self.bot.get_cog("Guess").scores(guild.id)[1] = 5
+        for day, who, answer in (("2026-12-31 20:00", guild.get_member(2), "📭 Nothing counted for <@2> in 2026."),
+                                 ("2027-02-01 12:00", None, "📭 Nothing counted for <@1> in 2027."),
+                                 ("2027-02-01 12:00", "server", "📭 Nothing counted in 2027.")):
+            self.assertEqual(await self.wrapped(day, guild, who), (answer, None))
+
+    async def test_wrapped_says_when_old_messages_are_missing(self):
+        guild = self.wrapped_server(1, counts=[("2026-12-27 12:00", 1, 1, 1, 0)])
+        self.assertNotIn("still", (await self.wrapped("2026-12-28 12:00", guild))[0])
+        self.bot.get_cog("Stats").read.clear()
+        self.assertIn("still reading", (await self.wrapped("2026-12-28 12:00", guild))[0])
+        # The next year needs no old messages
+        with (db := self.bot.get_cog("Stats").db):
+            db.execute("insert into main.activity values (?, 1, ?, 1, 0, 0)", (guild.id, self.hour("2027-05-01 12:00")))
+        self.assertNotIn("still", (await self.wrapped("2027-06-01 12:00", guild))[0])
+
+    async def test_wrapped_command(self):
+        command, guild = self.bot.get_command("wrapped"), self.server(self.person(1))
+        param, ctx = command.params["who"], MagicMock(guild=guild)
+        with self.assertRaises(commands.NoPrivateMessage):
+            for check in command.checks:
+                check(MagicMock(guild=None))
+        self.assertEqual(await commands.run_converters(ctx, param.converter, "server", param), "server")
+        ctx.guild.get_member = {123456789012345678: (member := MagicMock(discord.Member))}.get
+        self.assertIs(await commands.run_converters(ctx, param.converter, "<@123456789012345678>", param), member)
+        self.assertTrue(command.cooldown_after_parsing)  # or a mistyped name uses up the turn
+        for name in ("wrapped", "badges"):
+            cooldown = self.bot.get_command(name)._buckets
+            self.assertEqual((cooldown._cooldown.rate, cooldown._cooldown.per, cooldown._type), (1, 15, commands.BucketType.user))
+
+    async def wrapped_check(self, day, *guilds):
+        """Run the check for the post of 31 December once"""
+        cog = self.bot.get_cog("Wrapped")
+        with patch.object(type(self.bot), "guilds", guilds), self.time_is(day):
+            await cog.every_five_minutes.coro(cog)
+
+    async def test_wrapped_check_runs_every_five_minutes(self):
+        loop, guild = self.bot.get_cog("Wrapped").every_five_minutes, self.wrapped_server(1, counts=[("2026-12-27 12:00", 1, 1, 1, 0)])
+        self.assertEqual(loop.minutes, 5)
+        with patch.object(type(self.bot), "guilds", [guild]), self.time_is("2026-12-31 18:00"):
+            await asyncio.sleep(0.05)
+            guild.system_channel.send.assert_not_awaited()  # not before the bot is ready
+            self.bot._ready.set()
+            for _ in range(500):
+                if not guild.system_channel.send.called:
+                    await asyncio.sleep(0.01)
+        guild.system_channel.send.assert_awaited_once()
+        self.assertTrue(loop.is_running())
+        self.bot.get_cog("Wrapped").cog_unload()
+        await asyncio.sleep(0.01)
+        self.assertFalse(loop.is_running())
+
+    async def test_wrapped_is_posted_on_31_december(self):
+        guild = self.wrapped_server(1, 2, songs=[(2026, 1, "<@2>", 5)], counts=[
+            ("2026-12-27 12:00", 1, 5, 5, 0), ("2026-12-27 12:00", 2, 1, 0, 0), ("2027-05-01 12:00", 2, 1, 0, 0)])
+        send, saved = guild.system_channel.send, []
+        send.side_effect = lambda *_, **__: saved.append(settings.load("wrapped_posted"))
+        for day in ("2026-12-27 18:00", "2026-12-31 17:59"):
+            await self.wrapped_check(day, guild)
+        send.assert_not_awaited()
+        await self.wrapped_check("2026-12-31 18:00", guild)
+        send.assert_awaited_once()
+        self.assertIn("**Wrapped 2026** of this server\n💬 6 messages", send.call_args.args[0])
+        self.assertIn("Most messages: <@1>, 5 messages", send.call_args.args[0])
+        self.assertEqual(Image.open(send.call_args.kwargs["file"].fp).width, 1100)
+        # Person 1 has three badges, but Discord refuses a list with somebody twice. A title pings nobody.
+        self.assertEqual(send.call_args.kwargs["allowed_mentions"].to_dict()["users"], [1])
+        self.assertEqual(send.call_args.kwargs["allowed_mentions"].to_dict()["parse"], [])
+        for day in ("2026-12-31 18:05", "2027-01-07 17:55", "2027-12-31 17:59"):
+            await self.wrapped_check(day, guild)
+            await self.restart()
+            self.bot.get_cog("Stats").read.add(guild.id)
+        send.assert_awaited_once()
+        await self.wrapped_check("2027-12-31 18:00", guild)
+        self.assertIn("**Wrapped 2027** of this server\n💬 1 message\n", send.call_args.args[0])
+        self.assertEqual(saved, [{guild.id: 2026}, {guild.id: 2027}])  # already before sending
+
+    async def test_wrapped_missed_while_the_bot_was_off_is_posted_within_a_week(self):
+        for day, posts in (("2027-01-07 17:59", 1), ("2027-01-07 18:00", 0)):
+            guild = self.wrapped_server(1, counts=[("2026-12-27 12:00", 1, 1, 1, 0)])
+            await self.wrapped_check(day, guild)
+            self.assertEqual(guild.system_channel.send.await_count, posts)
+
+    async def test_wrapped_waits_for_a_server_that_is_not_ready(self):
+        away, unread, other = (self.wrapped_server(1, counts=[("2026-12-27 12:00", 1, 1, 1, 0)]) for _ in range(3))
+        away.unavailable = True
+        self.bot.get_cog("Stats").read.discard(unread.id)
+        for _ in range(2):
+            await self.wrapped_check("2026-12-31 18:00", away, unread, other)
+            self.assertEqual([guild.system_channel.send.await_count for guild in (away, unread, other)], [0, 0, 1])
+        away.unavailable = False
+        self.bot.get_cog("Stats").read.add(unread.id)
+        await self.wrapped_check("2027-01-02 12:00", away, unread, other)
+        self.assertEqual([guild.system_channel.send.await_count for guild in (away, unread, other)], [1, 1, 1])
+
+    async def test_wrapped_is_not_posted_everywhere(self):
+        counts = [("2026-12-27 12:00", 1, 1, 1, 0)]
+        off, silent, refused, other = (self.wrapped_server(1, counts=counts) for _ in range(4))
+        empty = self.wrapped_server(1, counts=[("2026-12-27 12:00", 1, 0, 0, 5)])
+        self.bot.get_cog("Awards").off[off.id] = 1
+        silent.system_channel = None
+        refused.system_channel.send.side_effect = discord.HTTPException(MagicMock(status=403), "Missing Permissions")
+        await self.wrapped_check("2026-12-31 18:00", off, silent, empty, refused, other)
+        other.system_channel.send.assert_awaited_once()
+        self.assertEqual(settings.load("wrapped_posted"), {guild.id: 2026 for guild in (off, silent, empty, refused, other)})
+        refused.system_channel.send.reset_mock()
+        self.bot.get_cog("Awards").off.clear()
+        await self.wrapped_check("2026-12-31 18:05", off, silent, empty, refused, other)
+        for guild in (off, empty, refused):
+            guild.system_channel.send.assert_not_awaited()
+
+    async def test_wrapped_is_sent_without_a_failed_picture(self):
+        problem = discord.HTTPException(MagicMock(status=403), "Missing Permissions")
+        threads = []
+
+        def broken(*_):
+            threads.append(threading.current_thread())
+            raise OSError("font")
+
+        async def no_files(text, file=None, **_):
+            if file:
+                raise problem
+
+        for failed in ("profile picture", "drawing", "attaching"):
+            guild = self.wrapped_server(1, counts=[("2026-12-27 12:00", 1, 1, 1, 0)])
+            ctx, cog = MagicMock(send=AsyncMock(), guild=guild, author=guild.get_member(1)), self.bot.get_cog("Wrapped")
+            if failed == "profile picture":
+                ctx.author.display_avatar.replace.return_value.read.side_effect = problem
+            if failed == "attaching":
+                ctx.send.side_effect = guild.system_channel.send.side_effect = no_files
+            with patch("cogs.Wrapped.draw", broken) if failed == "drawing" else contextlib.nullcontext():
+                with self.time_is("2026-12-31 18:00"):
+                    await self.run_command(cog, ctx, "wrapped", None)
+                await self.wrapped_check("2026-12-31 18:00", guild)
+            for send, pinged in ((ctx.send, False), (guild.system_channel.send, [1])):
+                self.assertIn("1 message", send.call_args.args[0])
+                self.assertIsNone(send.call_args.kwargs.get("file"))
+                users = send.call_args.kwargs["allowed_mentions"].users
+                self.assertEqual(users and [person.id for person in users], pinged)
+        self.assertEqual(len(threads), 2)
+        self.assertNotIn(threading.main_thread(), threads)
+
+    async def test_wrapped_picture(self):
+        draw, red = sys.modules["cogs.Wrapped"].draw, self.person(1, avatar=(255, 0, 0, 255)).display_avatar.replace().read.return_value
+        numbers = [("1,234,567", "messages"), ("123,456", "hours in voice\nsince 27 Dec"), ("366", "days active"), ("Sep", "best month")]
+
+        def shades(year, days):
+            """The colour in the middle of each day's square, in the order of the days"""
+            picture = Image.open(draw(year, None, days, numbers)).convert("RGB")
+            self.assertEqual(picture.size, (1100, 700))
+            first = datetime(year, 1, 1).weekday()
+            left = (1100 - ((first + len(days) - 1) // 7 * 19 + 16)) // 2
+            return [picture.getpixel((left + place // 7 * 19 + 8, 247 + place % 7 * 19)) for place in range(first, first + len(days))]
+
+        found = shades(2027, [*range(100), 5, 5, *[0] * 100, *[None] * 163])
+        self.assertEqual(len(set(found[1:100])), 5)
+        brightness = [sum(colour) for colour in found[1:100]]
+        self.assertEqual(brightness, sorted(brightness))
+        self.assertEqual(found[100:102], [found[5]] * 2)
+        quiet, coming = found[0], found[-1]
+        self.assertEqual(found[102:], [quiet] * 100 + [coming] * 163)
+        self.assertEqual(len({quiet, coming, *found}), 7)
+        self.assertEqual(shades(2026, [0] * 200 + [3] + [0] * 164)[199:202], [quiet, found[99], quiet])  # one day shines
+        # 54 weeks, the most there can be: a leap year that starts on a Sunday
+        self.assertEqual(shades(2040, [3] + [0] * 364 + [3])[::365], [found[99]] * 2)
+        for face, winners, height in ((red, [], 700), (None, [(red, "Most time in voice")] * 5, 900)):
+            picture = Image.open(draw(2028, face, [1] * 366, numbers, winners)).convert("RGB")
+            self.assertEqual(picture.size, (1100, height))
+            # Nothing reaches the edge, not even with long numbers
+            ground = picture.getpixel((0, 0))
+            for x in (20, 1080):
+                self.assertEqual({picture.getpixel((x, y)) for y in range(460, height)}, {ground})
+            self.assertEqual(picture.getpixel((110, 60)) == (255, 0, 0), bool(face))
+            self.assertEqual(picture.getpixel((50, 42)), ground)  # round
+
+    async def test_badges_command(self):
+        guild = self.wrapped_server(1, 2, counts=[
+            ("2026-12-01 11:00", 2, 99, 0, 0), ("2026-12-01 12:00", 1, 5, 0, 0), ("2026-12-30 12:00", 2, 1, 65, 0)],
+            old=[("2026-12-01 13:00", 2, 99, 0, 0)])
+        ctx = MagicMock(send=AsyncMock(), guild=guild)
+
+        async def badges(day):
+            with self.time_is(day):
+                return await self.run_command(self.bot.get_cog("Wrapped"), ctx, "badges")
+
+        self.assertEqual((await badges("2026-12-31 12:30")).split("\n"), [
+            "🏅 **Badges of the last month**", "💬 Most messages: <@1>, 5 messages", "🎙️ Most time in voice: <@2>, 1 h 5 min",
+            "📆 Most days active: <@1>, 1 day"])
+        self.assertIs(ctx.send.call_args.kwargs["allowed_mentions"].users, False)
+        self.assertIn("\n-# Counted since 1 December", await badges("2026-12-31 10:59"))
+        self.assertIn("Nothing", await badges("2027-03-01 12:00"))
+        with self.assertRaises(commands.NoPrivateMessage):
+            for check in self.bot.get_command("badges").checks:
+                check(MagicMock(guild=None))
 
     @staticmethod
     def user_data(number):
@@ -2770,6 +3417,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                          (200, {"afk_timeout": 45, "afk_channel": "Away", "memory_channel": str(channel), "awards": False}))
         self.assertRegex(message, "45")
         self.assertIn("#general", message)
+        self.assertIn("wrapped", message)  # the same switch
         self.assertNotIn("*", message)
         self.assertNotIn("UTC", message)  # the page says it in the visitor's own time
         self.assertEqual([settings.load(name) for name in ("afk_timeouts", "onthisday", "awards_off")],
@@ -2792,22 +3440,28 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         now = int(self.now.timestamp()) // 3600
         for server, person, hours_ago, messages, voice, afk in (
                 (guild, self.NIKOS, 0, 2, 30, 0), (guild, self.MARIA, 0, 1, 0, 5), (guild, self.NIKOS, 5 * 24, 0, 60, 0),
-                (guild, self.NIKOS, 20 * 24, 7, 0, 0),
+                (guild, self.NIKOS, 20 * 24, 7, 0, 0), (guild, self.MARIA, 20 * 24, 10, 0, 0),
                 (guild, self.NIKOS, 200 * 24, 1, 0, 0), (guild, 77, 1, 4, 0, 0), (other, self.STRANGER, 300 * 24, 9, 9, 9)):
             with patch("time.time", return_value=(now - hours_ago) * 3600 + 5):
                 self.bot.get_cog("Stats").add(server.id, person, messages, voice, afk)
         self.bot.get_cog("Guess").scores(guild.id)[self.MARIA] = 4
+        with self.bot.get_cog("Stats").db as db:  # an old message is only for the wrapped
+            db.execute("insert into main.history values (?, ?, ?, 1000, 0, 0)", (guild.id, self.MARIA, now))
         status, stats = await self.web(f"/api/servers/{guild.id}/stats?days=7")
         self.assertEqual((status, stats["since"], stats["hours"]),
                          (200, now - 200 * 24, [[now - 5 * 24, 0, 60], [now - 1, 4, 0], [now, 3, 30]]))
         avatar = stats["members"][0].pop("avatar")
         self.assertTrue(avatar.startswith("https://cdn.discordapp.com/"), avatar)
         self.assertEqual(stats["members"][0], {"id": str(self.NIKOS), "name": "Νίκος", "joined": "2024-05-01T10:00:00+00:00",
-                                               "messages": 2, "voice": 90, "afk": 0, "last": now, "points": 0})
-        self.assertEqual([(m["name"], m["afk"], m["points"]) for m in stats["members"][1:]], [("maria", 5, 4)])
+                                               "messages": 2, "voice": 90, "afk": 0, "last": now, "points": 0,
+                                               "badges": [["💬", "Most messages"], ["🎙️", "Most time in voice"],
+                                                          ["📆", "Most days active"]]})
+        self.assertEqual([(m["name"], m["afk"], m["points"], m["badges"]) for m in stats["members"][1:]],
+                         [("maria", 5, 4, [["🎯", "Most !guess points"], ["😴", "AFK king"]])])
         for days, messages in ((30, 9), (365, 10)):
             stats = (await self.web(f"/api/servers/{guild.id}/stats?days={days}"))[1]
             self.assertEqual(stats["members"][0]["messages"], messages)
+            self.assertEqual(["".join(emoji for emoji, _ in m["badges"]) for m in stats["members"]], ["🎙️📆", "💬🎯😴"])
         self.assertEqual(await self.web(f"/api/servers/{guild.id}/members/{self.NIKOS}?days=30"),
                          (200,
                           {"hours": [[now - 20 * 24, 7, 0], [now - 5 * 24, 0, 60], [now, 2, 30]],
@@ -2816,8 +3470,13 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             for path in ("stats", f"members/{self.NIKOS}"):
                 self.assertEqual((await self.web(f"/api/servers/{guild.id}/{path}?days={days}"))[0], 400, days)
         empty = (await self.web(f"/api/servers/{self.page_server('new', self.MARIA).id}/stats?days=7"))[1]
-        self.assertEqual((empty["since"], empty["hours"], empty["members"][0]["last"], empty["members"][0]["voice"]),
-                         (None, [], None, 0))
+        self.assertEqual((empty["since"], empty["hours"], empty["members"][0]["last"], empty["members"][0]["voice"],
+                          empty["members"][0]["badges"]), (None, [], None, 0, []))
+
+    async def test_page_explains_every_badge(self):
+        await self.dashboard()
+        page = (await asyncio.to_thread(self.browser.get, "/")).get_data(as_text=True)
+        self.assertEqual([label for _, emoji, label in sys.modules["cogs.Stats"].BADGES if f"{emoji} {label}" not in page], [])
 
     @staticmethod
     def no(status, code, text):

@@ -80,14 +80,22 @@ class Awards(commands.Cog):
             found["afk" if channel == guild.afk_channel else "voice"] += [m.id for m in channel.members if not m.bot]
         return found
 
-    def count(self, guild):
-        """Add one minute for everyone in voice and for the song they hear"""
-        now = {**self.in_voice(guild), "songs": []}
+    def song(self, guild):
+        """Return the title of the song that people hear now, or None"""
         vc = guild.voice_client
         if vc and vc.is_playing() and not all(member.bot for member in vc.channel.members):
             song = self.bot.get_cog("Music").current.get(guild.id)
             if song and not song.get("live") and "clip" not in song:
-                now["songs"].append(song["title"])
+                return song["title"]
+
+    @staticmethod
+    def duration(minutes):
+        return (f"{minutes // 60} h " if minutes >= 60 else "") + f"{minutes % 60} min"
+
+    def count(self, guild):
+        """Add one minute for everyone in voice and for the song they hear"""
+        title = self.song(guild)
+        now = {**self.in_voice(guild), "songs": [title] if title else []}
         for name, found in now.items():
             if found:
                 settings.save(f"{name}_{guild.id}", Counter(self.minutes(guild, name)) + Counter(found))
@@ -101,7 +109,7 @@ class Awards(commands.Cog):
             if best:
                 minutes, key = best
                 member = None if name == "songs" else guild.get_member(key)
-                duration = (f"{minutes // 60} h " if minutes >= 60 else "") + f"{minutes % 60} min"
+                duration = self.duration(minutes)
                 won.append((member, label, duration,
                             f"{emoji} {label}: {member.mention if member else f'**{key}**'}, {duration}"))
         return won

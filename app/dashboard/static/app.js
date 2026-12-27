@@ -476,7 +476,7 @@ function drawMembers({since, hours, members}) {
     const active = members.filter(({messages, voice}) => messages || voice).length;
     write($("active"), since === null ? "Who is around" : `${active} of ${plural(members.length, "person was", "people were")} active ${last}`);
     write($("counting"), since === null ? "Nothing is counted yet. This page fills up by itself when people write or talk."
-        : `Counting since ${date(since * HOUR)}. Nothing is known from before that day.`);
+        : `Counting since ${date(since * HOUR)}. Nothing from before that day is in these numbers.`);
     $("charts").hidden = since === null;
     drawCharts($("charts"), {since, hours}, range());
     const month = Math.floor(Date.now() / HOUR) - 30 * 24;
@@ -493,12 +493,13 @@ function drawMembers({since, hours, members}) {
     for (const cell of all("[data-sort]")) cell.ariaSort = cell.dataset.sort !== by ? null : down ? "descending" : "ascending";
     write($("found"), found.length === members.length ? plural(found.length, "person", "people") : `${found.length} of ${plural(members.length, "person", "people")}`);
     fill($("rows"), [found, range(), midnight(new Date())], () => found.map(member => {
-        const {id, name, avatar, messages, voice, afk, last, joined, points} = member;
+        const {id, name, avatar, messages, voice, afk, last, joined, points, badges} = member;
         const picture = make("img", {src: avatar, alt: "", width: 28, height: 28, loading: "lazy"});
         picture.onerror = () => { picture.style.visibility = "hidden"; };
+        const marks = badges.flatMap(([emoji, label]) => [" ", make("span", {className: "tip-on", role: "img", ariaLabel: label}, emoji)]);
         const cell = (text, value) => make("td", {className: value ? "" : "soft"}, text);
         return make("tr", {},
-            make("th", {scope: "row"}, make("button", {id: `person-${id}`, onclick: () => openPerson(member, since, days)}, picture, make("span", {}, name))),
+            make("th", {scope: "row"}, make("button", {id: `person-${id}`, onclick: () => openPerson(member, since, days)}, picture, make("span", {}, make("bdi", {}, name), ...marks))),
             cell(messages.toLocaleString("en-GB"), messages), cell(duration(voice), voice), cell(duration(afk), afk),
             cell(last === null ? "not yet" : ago(last), last), cell(joined ? date(new Date(joined)) : "unknown", joined), cell(String(points), points));
     }));
@@ -558,12 +559,13 @@ function chart(title, kind, list, value, text) {
     return make("figure", {}, make("figcaption", {}, title), plot);
 }
 
-async function openPerson({id, name, messages, voice, afk, last, joined, points}, since, days) {
+async function openPerson({id, name, messages, voice, afk, last, joined, points, badges}, since, days) {
     const facts = roles => $("facts").replaceChildren(...[
         ["Joined", joined ? date(new Date(joined)) : "unknown"],
         ["Last active", last === null ? "not yet" : ago(last)],
         [`Last ${LAST[days]}`, `${plural(messages, "message")}, ${duration(voice)} in voice, ${duration(afk)} AFK`],
         ["!guess points", points],
+        ["Badges", badges.map(badge => badge.join("\u00a0")).join(", ") || "none"],
         ["Roles", roles],
     ].flatMap(([term, text]) => [make("dt", {}, term), make("dd", {}, String(text))]));
     write($("person-name"), name);

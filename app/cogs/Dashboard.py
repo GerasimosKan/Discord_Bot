@@ -317,6 +317,7 @@ class Dashboard(commands.Cog):
     async def stats(self, guild, first_hour):
         stats, points = self.bot.get_cog("Stats"), self.bot.get_cog("Guess").scores(guild.id)
         counts, last = stats.members(guild.id, first_hour), stats.last_active(guild.id)
+        holders = stats.holders(guild, first_hour)
         return {
             "since": stats.since(guild.id),
             "hours": stats.hours(guild.id, first_hour),
@@ -326,6 +327,7 @@ class Dashboard(commands.Cog):
                 "joined": member.joined_at and member.joined_at.isoformat(),
                 **dict(zip(("messages", "voice", "afk"), counts.get(member.id, (0, 0, 0)))),
                 "last": last.get(member.id), "points": points.get(member.id, 0),
+                "badges": [(emoji, label) for holder, emoji, label, _ in holders if holder == member],
             } for member in guild.members if not member.bot],
         }
 
@@ -466,7 +468,7 @@ class Dashboard(commands.Cog):
             if not data["awards"]:
                 awards.off[guild.id] = 1
             problem = settings.save("awards_off", awards.off)
-            answers.append(f"The weekly awards are {'on' if data['awards'] else 'off'}.{problem}")
+            answers.append(f"The weekly awards and the wrapped are {'on' if data['awards'] else 'off'}.{problem}")
         return " ".join(answers)
 
 

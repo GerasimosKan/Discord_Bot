@@ -212,6 +212,8 @@ details thead th { font-weight: bold; }
 #find { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 32px 0 12px; }
 #find #search { width: 220px; }
 #found { margin-left: auto; }
+#badges { margin-bottom: 12px; }
+#badges span { margin-right: 12px; white-space: nowrap; }
 .scroll { overflow-x: auto; }
 #people { width: 100%; border-collapse: collapse; }
 #people th, #people td { padding: 0 12px; height: 44px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; font-weight: normal; }
@@ -222,7 +224,7 @@ details thead th { font-weight: bold; }
 #people [aria-sort=descending] button::after { content: " \2193"; }
 #people [aria-sort=ascending] button::after { content: " \2191"; }
 #people tbody button { display: flex; align-items: center; gap: 10px; text-align: left; white-space: normal; color: var(--blue); }
-#people tbody button:hover { text-decoration: underline; }
+#people tbody button:hover bdi { text-decoration: underline; }
 #people span { min-width: 0; max-width: 260px; }
 #people img { flex: none; border-radius: 50%; }
 

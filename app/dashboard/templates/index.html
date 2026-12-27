@@ -94,6 +94,7 @@
                 <label><input id="away" type="checkbox"> <span id="away-text">Not active for 30 days</span></label>
                 <p id="found" class="soft" role="status"></p>
             </div>
+            <p id="badges" class="soft">Badges: <span>💬 Most messages</span> <span>🎙️ Most time in voice</span> <span>📆 Most days active</span> <span>🎯 Most !guess points (all time)</span> <span>😴 AFK king</span></p>
             <div class="scroll">
                 <table id="people">
                     <thead>
@@ -159,8 +160,8 @@
                 <label for="memory">Post a memory every day in</label>
                 <select id="memory"></select>
                 <p id="memory-help" class="soft"></p>
-                <label><input id="awards" type="checkbox"> Post the weekly awards on Sunday</label>
-                <p class="soft">When this is off, the bot still counts and <code>!awards</code> still works.</p>
+                <label><input id="awards" type="checkbox"> Post the weekly awards on Sunday and the wrapped on 31 December</label>
+                <p class="soft">When this is off, the bot still counts, and <code>!awards</code>, <code>!badges</code> and <code>!wrapped</code> still work.</p>
                 <button id="save" class="main">Save changes</button>
             </form>
         </section>

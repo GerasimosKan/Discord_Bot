@@ -20,6 +20,8 @@ Feel free to do both  :wink::upside_down_face:
 - Leaves the voice channel after 5 minutes without people in it
 - Moves members who are muted for 3 minutes to the server's AFK channel; `!set_afk_timeout` changes the time
 - Weekly awards every Sunday evening: most time in voice, AFK king and top song; `!awards` shows who leads so far
+- Badges for the last month: `!badges` shows who has the most messages, time in voice, active days, `!guess` points and AFK time
+- `!wrapped` shows your year in a picture, `!wrapped @member` somebody else's and `!wrapped server` that of the whole server, which the bot also posts on 31 December
 - Welcomes new members and gives theme roles
 - `!onthisday` shows something posted in the channel on this date in an earlier year; `!onthisday on` does it every day
 - Dashboard: a web page with a password, to plan events, see who is around, write as the bot and change its settings
@@ -54,7 +56,9 @@ docker build -f DOCKERFILE -t elas_app:latest . && docker run -d --env-file app/
 
 Whoever knows the password manages every server the bot is in, so share it only with people you trust with all of them.
 
-For the statistics, the bot counts how many messages each member writes and how many minutes they spend in voice and in the AFK channel, per hour, and keeps the numbers for a year. It never keeps the text of a message or where it was written. It counts from the day this version runs.
+For the statistics, the bot counts how many messages each member writes and how many minutes they spend in voice and in the AFK channel, per hour, and how long each person heard which song, per year. The numbers are in the database `stats.db` in `app/music` and stay there until somebody deletes them. It never keeps the text of a message or where it was written.
+
+It counts from the day this version runs. At its first start in a server, it also reads this year's older messages there once, in the channels it can read, and keeps only how many each member wrote per hour. They count for `!wrapped`, not on the page. Time in voice and songs from before that day are not known.
 
 
 ## :desktop_computer: Built with
